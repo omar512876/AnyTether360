@@ -2,7 +2,14 @@
 
 Flag files live beside `AnyTether360.xex` on the console.
 The on-console names keep the project's old name for
-compatibility. Delete a flag and reboot to undo it.
+compatibility: the `Apps\AnyTether360\` folder,
+`AnyTether360.xex`, `AnyTether360.log`, every
+`anytether_*.txt` flag/status/command/guard file, and the
+`anytether_status=` / `anytether_cmd=` /
+`anytether_guide_guard=` file-format headers. Renaming any
+of those would break existing installs. Everything else in
+this repo uses the Tether360 name. Delete a flag and reboot
+to undo it.
 
 | File | Content | Effect |
 | --- | --- | --- |

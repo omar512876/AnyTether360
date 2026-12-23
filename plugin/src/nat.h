@@ -7,8 +7,8 @@
 // is proxied when wired-down, and title DHCP is answered locally
 // with the same identity or bridged to the phone for a
 // phone-subnet lease (Flow B). Shell owns hooks/queues/RNDIS.
-#ifndef ANYTETHER_NAT_H
-#define ANYTETHER_NAT_H
+#ifndef TETHER360_NAT_H
+#define TETHER360_NAT_H
 
 #include <stdbool.h>
 #include <stdint.h>

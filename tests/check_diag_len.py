@@ -12,7 +12,7 @@ import re
 import sys
 
 SRC = pathlib.Path(__file__).resolve().parent.parent / \
-    "shell/plugin/anytether_plugin.c"
+    "shell/plugin/tether360_plugin.c"
 WANTED = ("v7.3 diag", "netstack: tx queued",
           "netstack: tx actions", "ui: publish summary")
 LIMIT = 511

@@ -2,8 +2,8 @@
 // Kernel-only shim for the resident plugin: xsdk plugins link
 // libxsdk_plugin.a alone (no newlib stdio/malloc), so the proven title
 // driver code gets its few libc calls from here.
-#ifndef ANYTETHER_PLUGIN_SHIM_H
-#define ANYTETHER_PLUGIN_SHIM_H
+#ifndef TETHER360_PLUGIN_SHIM_H
+#define TETHER360_PLUGIN_SHIM_H
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>

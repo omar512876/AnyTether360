@@ -4,8 +4,8 @@
 // verified-inbound relevance. Ported from AnyWiFi360 v53-v73 pure
 // helpers (Omar's own GPL project) so the exact decisions the shell
 // makes on console are host-tested here. No I/O, no allocation.
-#ifndef ANYTETHER_NETSTACK_CORE_H
-#define ANYTETHER_NETSTACK_CORE_H
+#ifndef TETHER360_NETSTACK_CORE_H
+#define TETHER360_NETSTACK_CORE_H
 
 #include <stdbool.h>
 #include <stdint.h>

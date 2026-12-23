@@ -16,8 +16,8 @@
 // by row/panel strikes (Omar wants an EXTRA row below System
 // Settings named Tether360Manager, not an overwrite; the
 // configapp overwrite route was rejected and restored).
-#ifndef ANYTETHER_GUIDE_H
-#define ANYTETHER_GUIDE_H
+#ifndef TETHER360_GUIDE_H
+#define TETHER360_GUIDE_H
 
 #include <stdbool.h>
 #include <stdint.h>

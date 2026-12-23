@@ -9,8 +9,8 @@
 // with end=1 so torn reads are rejected. Freshness is seq
 // advancing (suspect >3 s, stale >8 s + 3 polls, commands gated
 // >3 s); boot_id change means plugin restart.
-#ifndef ANYTETHER_STATUS_H
-#define ANYTETHER_STATUS_H
+#ifndef TETHER360_STATUS_H
+#define TETHER360_STATUS_H
 
 #include <stdbool.h>
 #include <stddef.h>

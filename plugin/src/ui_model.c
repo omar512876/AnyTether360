@@ -519,8 +519,8 @@ void at_ui_build_main_ex(const AtStatusSnapshot *snap,
 		 "connection details");
 	copy_str(out->menu_label[2], sizeof out->menu_label[2],
 		 snap && snap->forwarding_enabled
-			 ? "turn anytether off"
-			 : "turn anytether on");
+			 ? "turn Tether360 off"
+			 : "turn Tether360 on");
 
 	for (i = 0; i < AT_UI_MENU_COUNT; i++)
 		out->menu_enabled[i] = false;

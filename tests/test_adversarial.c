@@ -163,7 +163,7 @@ static void test_status_honesty(void)
 	 * dead still derives ONLINE, and with forwarding_enabled
 	 * computed as stage==3 && !user_off (shell ui_poll) the
 	 * wizard says "not active yet" forever and the menu
-	 * offers an enabled "turn anytether off" whose counterpart
+	 * offers an enabled "turn Tether360 off" whose counterpart
 	 * "on" is then rejected. Fix = publish a forwarding_state
 	 * (active/user-off/boot-disabled/safe/reverted/failed)
 	 * and derive menu/wizard/guide-line from it. */
@@ -177,17 +177,17 @@ static void test_status_honesty(void)
 	at_ui_build_main(&s, false, 0, &m);
 	CHECK_STR(m.state_word, "ONLINE");
 	CHECK_STR(m.wizard, "phone online - forwarding not active yet");
-	CHECK_STR(m.menu_label[2], "turn anytether off");
+	CHECK_STR(m.menu_label[2], "turn Tether360 off");
 	CHECK(m.menu_enabled[2]);
 	at_status_format_guide_line(&s, buf, sizeof buf);
 	CHECK_STR(buf, "Online - 0 b/s down, 0 b/s up");
 
 	/* Same shape with forwarding_enabled false (boot guard):
-	 * menu offers enabled "turn anytether on" that the plugin
+	 * menu offers enabled "turn Tether360 on" that the plugin
 	 * must reject (log seq 1 and 3). */
 	s.forwarding_enabled = false;
 	at_ui_build_main(&s, false, 2, &m);
-	CHECK_STR(m.menu_label[2], "turn anytether on");
+	CHECK_STR(m.menu_label[2], "turn Tether360 on");
 	CHECK(m.menu_enabled[2]);
 	CHECK(at_ui_menu_action(&s, false, 2) ==
 	      AT_UI_ACTION_FORWARDING_ON);

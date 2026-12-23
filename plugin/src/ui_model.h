@@ -8,8 +8,8 @@
 // layer builds, and a future Guide overlay panel can reuse it
 // unchanged. All wording lives here so host tests pin it down;
 // the shell only draws tiles/text and reads the controller.
-#ifndef ANYTETHER_UI_MODEL_H
-#define ANYTETHER_UI_MODEL_H
+#ifndef TETHER360_UI_MODEL_H
+#define TETHER360_UI_MODEL_H
 
 #include <stdbool.h>
 #include <stdint.h>

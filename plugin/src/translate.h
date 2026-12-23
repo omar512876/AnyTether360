@@ -2,8 +2,8 @@
 // Tether360 MAC identity translation (see translate.c header for
 // provenance and scope). Portable C99, host-tested, shared with the
 // Xbox plugin shell.
-#ifndef ANYTETHER_TRANSLATE_H
-#define ANYTETHER_TRANSLATE_H
+#ifndef TETHER360_TRANSLATE_H
+#define TETHER360_TRANSLATE_H
 
 #include <stdint.h>
 

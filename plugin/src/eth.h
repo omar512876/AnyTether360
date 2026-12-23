@@ -4,8 +4,8 @@
 // (Omar's own GPL project), rewritten as host-testable C99. All IPv4
 // addresses are host-order uint32 (192.168.42.1 == 0xC0A82A01); wire
 // fields are written big-endian explicitly.
-#ifndef ANYTETHER_ETH_H
-#define ANYTETHER_ETH_H
+#ifndef TETHER360_ETH_H
+#define TETHER360_ETH_H
 
 #include <stdbool.h>
 #include <stdint.h>

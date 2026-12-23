@@ -73,7 +73,7 @@ int main(void)
 	CHECK_STR(m.upload_sub, "upload - ping 3 ms");
 	CHECK_STR(m.menu_label[0], "reconnect");
 	CHECK_STR(m.menu_label[1], "connection details");
-	CHECK_STR(m.menu_label[2], "turn anytether off");
+	CHECK_STR(m.menu_label[2], "turn Tether360 off");
 	CHECK(m.menu_enabled[0] && m.menu_enabled[1] &&
 	      m.menu_enabled[2]);
 	CHECK_HAS(m.footer, "A");
@@ -102,7 +102,7 @@ int main(void)
 	s.forwarding_active = false;
 	s.title_phone_ip = 0;
 	at_ui_build_main(&s, false, 2, &m);
-	CHECK_STR(m.menu_label[2], "turn anytether on");
+	CHECK_STR(m.menu_label[2], "turn Tether360 on");
 	CHECK_STR(m.wizard, "phone online - forwarding is off");
 	CHECK_STR(m.phone_line2, "xbox LAN 192.168.1.50");
 	CHECK_STR(m.phone_line3, "plugin 10.20.30.24");
@@ -213,7 +213,7 @@ int main(void)
 	at_ui_build_main(&s, false, 2, &m);
 	CHECK_STR(m.state_word, "ERROR");
 	CHECK_HAS(m.wizard, "forwarding stopped");
-	CHECK_STR(m.menu_label[2], "turn anytether on");
+	CHECK_STR(m.menu_label[2], "turn Tether360 on");
 	CHECK(m.menu_enabled[2] && m.menu_enabled[0]);
 	CHECK(at_ui_menu_action(&s, false, 2) ==
 	      AT_UI_ACTION_FORWARDING_ON);

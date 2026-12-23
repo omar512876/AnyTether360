@@ -7,8 +7,8 @@
 // Wire format reminder: every RNDIS field is LITTLE-ENDIAN. The Xbox 360
 // PPC is big-endian, so all encode/decode below is explicit byte work --
 // never cast a wire buffer to a struct.
-#ifndef ANYTETHER_RNDIS_H
-#define ANYTETHER_RNDIS_H
+#ifndef TETHER360_RNDIS_H
+#define TETHER360_RNDIS_H
 
 #include <stdbool.h>
 #include <stddef.h>

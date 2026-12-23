@@ -9,7 +9,7 @@ make sim
 
 ## Xbox 360 plugin
 
-Building `AnyTether360.xex` needs:
+Building the plugin `.xex` needs:
 
 - an [xenosworks/xsdk](https://github.com/xenosworks/xsdk)
   checkout, with its library built
