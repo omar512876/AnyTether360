@@ -23,14 +23,49 @@ static void put_be32(uint8_t *p, uint32_t v)
 	p[2] = (uint8_t)(v >> 8);
 	p[3] = (uint8_t)v;
 }
+/* Ones-complement accumulation, word-wise. A BE32 word is
+ * congruent to its two BE16 halves mod 65535 (2^16 == 1), so
+ * accumulating BE32 words in 64 bits and folding at the end
+ * gives the identical checksum to the byte-pair loop for every
+ * input (tests/bench_opt.c selfcheck: exact, len 0..2048).
+ * This is NOT incremental checksum: callers still recompute
+ * over the whole payload, which sim S8 requires (title/phone
+ * checksum-offload garbage must be repaired, not adjusted).
+ * The 2-mod-4 prologue keeps wide loads word-aligned in the
+ * common frame layout (eth+ihl puts L4 at frame+34); odd
+ * pointers take the old byte-pair loop. PPC loop body goes
+ * 9 insns/8B -> 10 insns/16B (xsdk gcc -mcpu=cell -O3). */
 static uint32_t csum_add(uint32_t sum, const uint8_t *p, uint32_t len)
 {
-	uint32_t i;
-	for (i = 0; i + 1 < len; i += 2)
-		sum += be16(p + i);
-	if (len & 1)
-		sum += (uint32_t)p[len - 1] << 8;
-	return sum;
+	uint64_t acc = sum;
+	if (len >= 2 && ((uintptr_t)p & 3u) == 2u) {
+		acc += be16(p);
+		p += 2;
+		len -= 2;
+	}
+	if (((uintptr_t)p & 1u) == 0u) {
+		while (len >= 8) {
+			acc += be32(p);
+			acc += be32(p + 4);
+			p += 8;
+			len -= 8;
+		}
+		if (len >= 4) {
+			acc += be32(p);
+			p += 4;
+			len -= 4;
+		}
+	}
+	while (len >= 2) {
+		acc += be16(p);
+		p += 2;
+		len -= 2;
+	}
+	if (len)
+		acc += (uint32_t)p[0] << 8;
+	while (acc >> 32)
+		acc = (acc & 0xffffffffu) + (uint32_t)(acc >> 32);
+	return (uint32_t)acc;
 }
 static uint16_t csum_finish(uint32_t sum)
 {
@@ -321,12 +356,14 @@ void at_nat_expire(AtNatState *st, uint32_t now_ms)
 	uint32_t i;
 	gate_expire(st, now_ms);
 	for (i = 0; i < AT_NAT_MAPPINGS; i++) {
+		uint32_t timeout;
+		if (!st->map[i].used)
+			continue;
 		/* v7 per-proto timeouts: TCP long-lived, UDP medium,
 		 * ICMP/generic short. Uniform 120 s killed idle TCP. */
-		uint32_t timeout = st->map[i].proto == 6 ? 3600000u :
+		timeout = st->map[i].proto == 6 ? 3600000u :
 			st->map[i].proto == 17 ? 300000u : 60000u;
-		if (st->map[i].used &&
-		    (int32_t)(now_ms - st->map[i].last_ms) >
+		if (		    (int32_t)(now_ms - st->map[i].last_ms) >
 			    (int32_t)timeout)
 			st->map[i].used = false;
 	}
@@ -647,13 +684,32 @@ static AtNatMapping *map_find(AtNatState *st, uint8_t proto,
 			      uint16_t remote_port)
 {
 	uint32_t i;
-	for (i = 0; i < AT_NAT_MAPPINGS; i++) {
-		AtNatMapping *m = &st->map[i];
+	/* Last-flow cache: established flows repeat, and a hit deep
+	 * in the 256-entry table otherwise costs a full scan per
+	 * packet. The cached entry is revalidated against the full
+	 * key, so expiry/eviction/session flush (incl. the shell's
+	 * direct map memset) can only cause a miss, never a wrong
+	 * mapping. Keys are unique in the table (create runs only
+	 * after a find miss), so a validated hit is the same entry
+	 * the scan would return. */
+	{
+		AtNatMapping *m = &st->map[st->map_cache_out &
+					   (AT_NAT_MAPPINGS - 1u)];
 		if (m->used && m->proto == proto &&
 		    m->local_port == local_port &&
 		    m->remote_ip == remote_ip &&
 		    m->remote_port == remote_port)
 			return m;
+	}
+	for (i = 0; i < AT_NAT_MAPPINGS; i++) {
+		AtNatMapping *m = &st->map[i];
+		if (m->used && m->proto == proto &&
+		    m->local_port == local_port &&
+		    m->remote_ip == remote_ip &&
+		    m->remote_port == remote_port) {
+			st->map_cache_out = (uint16_t)i;
+			return m;
+		}
 	}
 	return NULL;
 }
@@ -675,6 +731,7 @@ static AtNatMapping *map_create(AtNatState *st, uint8_t proto,
 			m->remote_port = remote_port;
 			m->last_ms = now_ms;
 			st->tx_map_created++;
+			st->map_cache_out = (uint16_t)i;
 			return m;
 		}
 	}
@@ -711,6 +768,7 @@ static AtNatMapping *map_create(AtNatState *st, uint8_t proto,
 			m->remote_port = remote_port;
 			m->last_ms = now_ms;
 			st->tx_map_created++;
+			st->map_cache_out = (uint16_t)best;
 			return m;
 		}
 	}
@@ -1038,6 +1096,19 @@ uint32_t at_nat_outbound(AtNatState *st, uint8_t *frame, uint32_t len,
 			st->tx_arp_forwarded++;
 			return AT_NAT_TX_FORWARD;
 		}
+		/* v8.2 counter only (see nat.h): ARP to a LAN
+		 * peer stays local by design. */
+		if (c->title_ip && fi.arp_sender_ip == c->title_ip &&
+		    fi.arp_target_ip &&
+		    fi.arp_target_ip != c->title_ip &&
+		    fi.arp_target_ip != c->title_gw &&
+		    fi.arp_target_ip != c->title_dns &&
+		    (fi.arp_target_ip &
+		     (c->title_mask ? c->title_mask : 0xffffff00u)) ==
+			    (c->title_ip &
+			     (c->title_mask ? c->title_mask :
+					      0xffffff00u)))
+			st->tx_arp_lan_local++;
 		return AT_NAT_TX_LOCAL_ONLY;
 	}
 	if (fi.ethertype != 0x0800) {
@@ -1061,6 +1132,22 @@ uint32_t at_nat_outbound(AtNatState *st, uint8_t *frame, uint32_t len,
 				(c->phone_ip & c->phone_mask);
 		bool selects_phone = fi.dhcp_opt54 && c->phone_gw &&
 			fi.dhcp_opt54 == c->phone_gw;
+		/* Title acceptance of the tentative lease: a
+		 * REQUEST (title chaddr, client port, full BOOTP)
+		 * selecting exactly the tentative yiaddr promotes
+		 * it to title_phone_ip. This is the promotion the
+		 * repeated-OFFER path used to fake: the title
+		 * demonstrably received and chose the offer.
+		 * Never while bypass is blocked (LAN won). */
+		if (fi.dhcp_msgtype == 3 && chaddr_title &&
+		    fi.src_port == 68 && total >= ihl + 8 + 240 &&
+		    fi.dhcp_opt50 && fi.dhcp_opt50 == st->dhcp_tentative_ip &&
+		    tentative_fresh(st, now_ms) && !st->bypass_blocked) {
+			c->title_phone_ip = fi.dhcp_opt50;
+			st->title_phone_ms = now_ms;
+			st->dhcp_tentative_ip = 0;
+			st->rx_dhcp_tentative_promoted++;
+		}
 		if (fi.src_port != 68 || !chaddr_title ||
 		    total < ihl + 8 + 240) {
 			st->tx_dhcp_starved++;
@@ -1428,13 +1515,14 @@ uint32_t at_nat_outbound(AtNatState *st, uint8_t *frame, uint32_t len,
 			uint16_t frag = be16(frame + 20);
 			if (frag & 0x1fffu) {
 				uint32_t i2;
+				uint16_t frag_id = be16(frame + 18);
 				AtNatMapping *fm = NULL;
 				for (i2 = 0; i2 < AT_NAT_MAPPINGS; i2++) {
 					AtNatMapping *cand = &st->map[i2];
 					if (cand->used &&
 					    cand->proto == fi.ip_proto &&
 					    cand->remote_ip == fi.dst_ip &&
-					    cand->ip_id == be16(frame + 18)) {
+					    cand->ip_id == frag_id) {
 						fm = cand;
 						break;
 					}
@@ -1518,8 +1606,10 @@ uint32_t at_nat_outbound(AtNatState *st, uint8_t *frame, uint32_t len,
 						    o->proto == fi.ip_proto &&
 						    o->wire_local_port == wp &&
 						    o->wire_remote_ip == wire_dst &&
-						    o->remote_port == remote_port)
+						    o->remote_port == remote_port) {
 							clash = true;
+							break;
+						}
 					}
 					if (!clash) { assigned = true; break; }
 					wp = (uint16_t)(wp + 1u);
@@ -1848,9 +1938,26 @@ uint32_t at_nat_inbound(AtNatState *st, uint8_t *frame, uint32_t len,
 				return AT_NAT_RX_DROP;
 			}
 			if (fi.dhcp_msgtype == 2) {
-				st->dhcp_tentative_ip = yi; /* not yet lease */
+				/* OFFER only refreshes the tentative
+				 * lease, however often it repeats (P1):
+				 * an undelivered/unaccepted OFFER is not
+				 * the title's address, and promoting it
+				 * to title_phone_ip fabricated release/
+				 * Flow-B evidence (title_phone_fresh)
+				 * for a lease XNet never accepted.
+				 * Promotion requires title acceptance:
+				 * ACK (below), a REQUEST selecting this
+				 * yiaddr (outbound path), or the title
+				 * sourcing ARP/data from it (learn()).
+				 * Tentative still opens the bridge/ARP
+				 * gates while fresh, so the exchange
+				 * can complete once a user registers. */
+				st->dhcp_tentative_ip = yi;
 				st->dhcp_tentative_ms = now_ms;
-				st->bypass_blocked = false;
+				/* No bypass_blocked clear on OFFER:
+				 * LAN-won stays won until title
+				 * acceptance (REQUEST/ACK) or gate
+				 * repeat evidence. */
 			} else { /* ACK */
 				c->title_phone_ip = yi;
 				st->title_phone_ms = now_ms;
@@ -1948,6 +2055,8 @@ uint32_t at_nat_inbound(AtNatState *st, uint8_t *frame, uint32_t len,
 					have_ports = false;
 				}
 				if (have_ports) {
+					uint32_t emb_src = be32(emb + 12);
+					uint32_t emb_dst = be32(emb + 16);
 					for (i = 0; i < AT_NAT_MAPPINGS; i++) {
 						AtNatMapping *cand = &st->map[i];
 						uint16_t wire = cand->wire_local_port ?
@@ -1956,9 +2065,9 @@ uint32_t at_nat_inbound(AtNatState *st, uint8_t *frame, uint32_t len,
 						    cand->proto == eproto &&
 						    wire == elocal &&
 						    cand->remote_port == eremote &&
-						    be32(emb + 12) == c->phone_ip &&
-						    (be32(emb + 16) == cand->wire_remote_ip ||
-						     be32(emb + 16) == cand->remote_ip)) {
+						    emb_src == c->phone_ip &&
+						    (emb_dst == cand->wire_remote_ip ||
+						     emb_dst == cand->remote_ip)) {
 							uint8_t *ip = frame + 14;
 							cand->last_ms = now_ms;
 							cand->packets_in++;
@@ -2025,11 +2134,12 @@ uint32_t at_nat_inbound(AtNatState *st, uint8_t *frame, uint32_t len,
 		}
 		if (is_frag && !first_frag) {
 			/* non-first fragment: match by proto/src/ip_id */
+			uint16_t frag_id = be16(frame + 18);
 			for (i = 0; i < AT_NAT_MAPPINGS; i++) {
 				AtNatMapping *cand = &st->map[i];
 				if (cand->used && cand->proto == fi.ip_proto &&
 				    cand->wire_remote_ip == fi.src_ip &&
-				    cand->ip_id && cand->ip_id == be16(frame + 18)) {
+				    cand->ip_id && cand->ip_id == frag_id) {
 					m = cand;
 					break;
 				}
@@ -2053,21 +2163,42 @@ uint32_t at_nat_inbound(AtNatState *st, uint8_t *frame, uint32_t len,
 			st->rx_data_delivered++;
 			return AT_NAT_RX_DELIVER;
 		}
-		for (i = 0; i < AT_NAT_MAPPINGS; i++) {
+		/* Last-flow cache, validated like map_find's (full
+		 * key + not expired); a stale entry only costs the
+		 * scan below. */
+		{
+			AtNatMapping *cand = &st->map[st->map_cache_in &
+						      (AT_NAT_MAPPINGS - 1u)];
+			uint16_t cand_wire = cand->wire_local_port ?
+				cand->wire_local_port : cand->local_port;
+			uint32_t timeout = cand->proto == 6 ? 3600000u :
+				cand->proto == 17 ? 300000u : 60000u;
+			if (cand->used && cand->proto == fi.ip_proto &&
+			    cand_wire == local_port &&
+			    cand->wire_remote_ip == fi.src_ip &&
+			    cand->remote_port == remote_port &&
+			    (int32_t)(now_ms - cand->last_ms) <=
+				    (int32_t)timeout)
+				m = cand;
+		}
+		for (i = 0; !m && i < AT_NAT_MAPPINGS; i++) {
 			AtNatMapping *cand = &st->map[i];
 			uint16_t cand_wire = cand->wire_local_port ?
 				cand->wire_local_port : cand->local_port;
-			/* expiry check inbound (caller-independent) */
-			uint32_t timeout = cand->proto == 6 ? 3600000u :
-				cand->proto == 17 ? 300000u : 60000u;
-			if (cand->used &&
-			    (int32_t)(now_ms - cand->last_ms) > (int32_t)timeout)
-				continue;
 			if (cand->used && cand->proto == fi.ip_proto &&
 			    cand_wire == local_port &&
 			    cand->wire_remote_ip == fi.src_ip &&
 			    cand->remote_port == remote_port) {
+				/* expiry check inbound (caller-independent);
+				 * only a key match pays for it now */
+				uint32_t timeout = cand->proto == 6 ?
+					3600000u : cand->proto == 17 ?
+					300000u : 60000u;
+				if ((int32_t)(now_ms - cand->last_ms) >
+					    (int32_t)timeout)
+					continue;
 				m = cand;
+				st->map_cache_in = (uint16_t)i;
 				break;
 			}
 		}

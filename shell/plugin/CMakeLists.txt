@@ -12,7 +12,10 @@ add_library(anytether_plugin OBJECT
 	../../plugin/src/eth.c
 	../../plugin/src/translate.c
 	../../plugin/src/netstack_core.c
-	../../plugin/src/nat.c)
+	../../plugin/src/nat.c
+	../../plugin/src/status.c
+	../../plugin/src/ui_model.c
+	../../plugin/src/guide.c)
 set_target_properties(anytether_plugin PROPERTIES C_STANDARD 17 C_EXTENSIONS ON)
 target_compile_options(anytether_plugin PRIVATE -Wall -Wextra -Werror)
 # Free 17559 range 0x91429000-0x91680000 (xsdk GUIDE "Plugins").

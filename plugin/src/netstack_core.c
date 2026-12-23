@@ -429,6 +429,12 @@ bool at_ns_extension_credit(uint32_t snap_tx, uint32_t cur_tx,
 {
 	return cur_tx > snap_tx || cur_rx > snap_rx;
 }
+bool at_ns_dhcp_ack_credit(uint32_t dhcp_msgtype, bool delivered,
+			   bool release_evidence, bool force_revert)
+{
+	return dhcp_msgtype == 5u && delivered && release_evidence &&
+	       !force_revert;
+}
 uint32_t at_ns_reg_refresh_ms(uint32_t now_ms)
 {
 	return now_ms;
@@ -440,4 +446,121 @@ bool at_ns_user_identity_eq(uint32_t user1, uint32_t attach1,
 {
 	return attach1 != 0 && attach1 == attach2 && user1 == user2 &&
 		recv1 == recv2 && link1 == link2 && xcomp1 == xcomp2;
+}
+
+bool at_ns_dhcp_path_credit(uint32_t dhcp_msgtype, bool authenticated,
+			    bool release_evidence, bool force_revert)
+{
+	return (dhcp_msgtype == 2u || dhcp_msgtype == 5u) &&
+		authenticated && release_evidence && !force_revert;
+}
+bool at_ns_dhcp_verified_credit(uint32_t dhcp_msgtype,
+				bool authenticated, bool delivered,
+				bool release_evidence,
+				bool force_revert)
+{
+	return delivered && at_ns_dhcp_path_credit(dhcp_msgtype,
+						   authenticated,
+						   release_evidence,
+						   force_revert);
+}
+bool at_ns_title_switch_grace(bool active, bool link_active,
+			      bool verified, bool force_revert,
+			      uint32_t grace_count)
+{
+	return active && link_active && !verified && !force_revert &&
+		grace_count < AT_NS_TITLE_SWITCH_GRACE_MAX;
+}
+bool at_ns_users0_walk_due(uint32_t last_walk_ms, uint32_t now_ms,
+			   bool active, uint32_t user_count)
+{
+	return active && user_count == 0u &&
+		now_ms - last_walk_ms >= AT_NS_USERS0_WALK_MS;
+}
+bool at_ns_revert_clock_runs(bool link_ready, bool release,
+			     bool force_revert)
+{
+	return force_revert || (link_ready && release);
+}
+bool at_ns_log_rotate_due(uint32_t file_bytes, uint32_t max_bytes)
+{
+	return max_bytes != 0u && file_bytes > max_bytes;
+}
+uint32_t at_ns_log_ring_drop(const char *buf, uint32_t len,
+			     uint32_t keep_bytes)
+{
+	if (!buf || len <= keep_bytes)
+		return 0;
+	uint32_t drop = len - keep_bytes;
+	while (drop < len && buf[drop - 1u] != '\n')
+		drop++;
+	return drop;
+}
+
+/* ---- v8.2 TX accounting (see netstack_core.h) ---- */
+static uint32_t tx_acct_read(const uint32_t *field)
+{
+	return *(const volatile uint32_t *)field;
+}
+void at_tx_acct_enqueue(AtTxAccounting *a)
+{
+	uint32_t depth, hw;
+	__sync_fetch_and_add(&a->queued, 1u);
+	depth = __sync_add_and_fetch(&a->depth, 1u);
+	hw = tx_acct_read(&a->depth_highwater);
+	while (depth > hw &&
+	       !__sync_bool_compare_and_swap(&a->depth_highwater,
+					     hw, depth))
+		hw = tx_acct_read(&a->depth_highwater);
+}
+void at_tx_acct_drain(AtTxAccounting *a)
+{
+	__sync_fetch_and_add(&a->drained, 1u);
+	__sync_fetch_and_sub(&a->depth, 1u);
+}
+void at_tx_acct_flush(AtTxAccounting *a)
+{
+	__sync_fetch_and_add(&a->flushed, 1u);
+	__sync_fetch_and_sub(&a->depth, 1u);
+}
+void at_tx_acct_action(AtTxAccounting *a, uint32_t nat_action)
+{
+	/* AT_NAT_TX_LOCAL_ONLY=0, FORWARD=1,
+	 * REPLY_TO_TITLE=2, DROP=3 (nat.h). */
+	if (nat_action == 0u)
+		__sync_fetch_and_add(&a->local_only, 1u);
+	else if (nat_action == 2u)
+		__sync_fetch_and_add(&a->reply_title, 1u);
+	else if (nat_action == 3u)
+		__sync_fetch_and_add(&a->nat_drop, 1u);
+}
+void at_tx_acct_orig(AtTxAccounting *a, uint32_t ret)
+{
+	__sync_fetch_and_add(&a->orig_called, 1u);
+	if (ret)
+		__sync_fetch_and_add(&a->orig_ret_nz, 1u);
+	else
+		__sync_fetch_and_add(&a->orig_ret0, 1u);
+}
+void at_tx_acct_skip_lan(AtTxAccounting *a)
+{
+	__sync_fetch_and_add(&a->skip_lan_hook, 1u);
+}
+int32_t at_tx_acct_residual(const AtTxAccounting *a)
+{
+	uint32_t queued = 0, drained = 0, flushed = 0, depth = 0;
+	uint32_t attempt;
+	for (attempt = 0; attempt < 4u; attempt++) {
+		uint32_t q2;
+		queued = tx_acct_read(&a->queued);
+		drained = tx_acct_read(&a->drained);
+		flushed = tx_acct_read(&a->flushed);
+		depth = tx_acct_read(&a->depth);
+		q2 = tx_acct_read(&a->queued);
+		if (q2 == queued &&
+		    tx_acct_read(&a->depth) == depth)
+			break;
+		queued = q2;
+	}
+	return (int32_t)(queued - drained - depth - flushed);
 }

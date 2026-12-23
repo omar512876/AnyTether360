@@ -24,16 +24,43 @@ static uint32_t get_be32(const uint8_t *p)
 	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+/* Word-wise ones-complement sum: BE32 words are congruent to
+ * their BE16 halves mod 65535, so the result is identical to
+ * the byte-pair loop for every input (tests/bench_opt.c
+ * selfcheck vs a byte-pair reference, len 0..2048). Still a
+ * full recompute, never incremental. */
 uint16_t eth_ip_checksum(const uint8_t *data, uint32_t len)
 {
-	uint32_t sum = 0;
-	while (len > 1) {
-		sum += get_be16(data);
+	uint64_t acc = 0;
+	uint32_t sum;
+	if (len >= 2 && ((uintptr_t)data & 3u) == 2u) {
+		acc += get_be16(data);
+		data += 2;
+		len -= 2;
+	}
+	if (((uintptr_t)data & 1u) == 0u) {
+		while (len >= 8) {
+			acc += get_be32(data);
+			acc += get_be32(data + 4);
+			data += 8;
+			len -= 8;
+		}
+		if (len >= 4) {
+			acc += get_be32(data);
+			data += 4;
+			len -= 4;
+		}
+	}
+	while (len >= 2) {
+		acc += get_be16(data);
 		data += 2;
 		len -= 2;
 	}
 	if (len)
-		sum += (uint32_t)data[0] << 8;
+		acc += (uint32_t)data[0] << 8;
+	while (acc >> 32)
+		acc = (acc & 0xffffffffu) + (uint32_t)(acc >> 32);
+	sum = (uint32_t)acc;
 	while (sum >> 16)
 		sum = (sum & 0xFFFFu) + (sum >> 16);
 	return (uint16_t)~sum;

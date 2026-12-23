@@ -32,6 +32,28 @@
 // across boots, assumed gw/dns seeding, MSS clamp, fragment +
 // generic-proto NAT, ICMP-error reverse NAT, bigger sample ring,
 // plain-English stage, revert extension on real NAT/DHCP traffic.
+// v8.2 (host-only, console-unverified): ONLINE/STALE flicker
+// fix on top of v8.1-guide. Publish cadence on the real clock
+// (ns_tick_ms; g_ms sleep-counting slipped seconds behind
+// log/USB bursts), ui_poll before netstack/guide in pump,
+// publish before the log snapshot, no flush for the status
+// file, rename re-arm + non-truncating fallback, Manager
+// hysteresis (suspect >3 s, stale >8 s + >=3 polls, command
+// gate >3 s), publish/read/TX counters. Flow B forwarding
+// classification/gating unchanged; TX changes are accounting
+// only (drained/local_only/nat_drop/reply_title, depth gauge
+// + invariant, orig_called/ret0/retNZ replacing the dead
+// completed/no-complete pair, tx_arp_lan_local,
+// tx_skip_lan_hook not counted mirrored).
+// v8.0-ui (host-only, console-unverified): Metro interface layer
+// on top of the PROVEN v7.3 forwarding. Status publish + command
+// poll (plugin/src/status.c) behind anytether_ui.txt (absent =
+// off, v7.3 behaviour), toasts behind anytether_toast.txt with
+// the XNotifyQueueUI call compile-guarded off, read-only Guide
+// probe behind anytether_guide_probe.txt. Forwarding paths are
+// untouched except a TX byte counter, a ping send tick, and a
+// user forwarding-off latch checked in netstack_set_link (all
+// inert by default). Manager title: shell/manager/.
 // v6: v5 force-revert PASS (users=1, FTP alive) but real Ethernet-
 // pull Aurora no-internet: title kept router-subnet identity while
 // phone NAT routes only its DHCP subnet. v6 adds in-plugin IPv4 NAT
@@ -50,10 +72,22 @@
 #include "../../plugin/src/translate.h"
 #include "../../plugin/src/netstack_core.h"
 #include "../../plugin/src/nat.h"
+#include "../../plugin/src/status.h"
+#include "../../plugin/src/ui_model.h"
+#include "../../plugin/src/guide.h"
 
-#define AT_VERSION "AnyTether360 v7.3"
+#define AT_VERSION "AnyTether360 v8.2"
+#define AT_VERSION_SHORT "v8.2"
 
 static uint32_t g_ms;
+/* Real elapsed ms (KeQuerySystemTime), defined with the
+ * netstack guard below. g_ms only advances by sleeps, so
+ * work time (log/USB bursts) made every g_ms cadence run
+ * late in real time: the v8.1 publish/stale flicker root
+ * cause. UI publish/poll cadence uses this clock; g_ms
+ * remains the facts clock inside snapshots and all
+ * forwarding timing. */
+static uint32_t ns_tick_ms(void);
 
 /* Stage file: change-only + 5 s throttle (AnyWiFi v22 freeze fix),
  * force bypasses throttle for CONNECTED/failure stages. */
@@ -97,6 +131,47 @@ static bool plugin_disabled(void)
 	}
 	return cached;
 }
+
+/* v8 interface state (see ui_poll after netstack_poll).
+ * ui_user_forwarding_off is the only forwarding-path latch:
+ * false by default, checked in netstack_set_link, so v7.3
+ * behaviour is identical until a Manager command sets it. */
+static void ui_poll(void);
+static void guide_probe_poll(void);
+static void guide_poll(void); /* Track 1 Guide row spike, below */
+static volatile bool ui_user_forwarding_off;
+/* Verified-forwarding credit captured at user turn-off, restored
+ * on the turn-on re-link: a user toggle must not re-arm the
+ * 120 s auto-revert against an idle title and latch forwarding
+ * off for the boot (netstack_set_link resets verified on every
+ * link-up, which is right for a replug, wrong for a toggle). */
+static volatile bool ui_verified_before_off;
+static volatile bool ui_reconnect_pending;
+static volatile bool ui_rerun_session;
+static volatile bool ui_safe_mode;
+static volatile bool ui_parked;
+static volatile bool ui_park_rerunnable;
+enum {
+	UI_PHASE_NONE = 0,
+	UI_PHASE_CONFIG,
+	UI_PHASE_RNDIS,
+	UI_PHASE_DHCP,
+	UI_PHASE_CONNECTED,
+	UI_PHASE_PARKED
+};
+static volatile uint32_t ui_session_phase;
+static volatile uint32_t ui_error_reason; /* AtStatusReason */
+static volatile bool ui_rndis_found;
+static volatile bool ui_rndis_ready;
+/* v8 counters: TX bytes beside ns_tx_seen (tx_eth success),
+ * gateway ping RTT from send tick to reply (rx_dispatch). */
+static volatile uint32_t tx_bytes;
+/* Counter generation for status rates: bumped every session
+ * run, including same-gen Manager-reconnect reruns, so the
+ * tracker never reads a counter reset as a 32-bit wrap. */
+static volatile uint32_t ui_counter_gen;
+static volatile uint32_t ping_send_ms;
+static volatile int32_t ping_rtt_ms = -1;
 
 static void sleep_ms(uint32_t ms)
 {
@@ -593,7 +668,7 @@ static void plug_record(const char *outcome)
 	if (plug_recorded_gen == device_gen && device_gen)
 		return;
 	plug_recorded_gen = device_gen;
-	aw_plugin_log("plug-record: build=v5 gen=%u vid=%04X pid=%04X class=%02X/%02X/%02X speed=%u layout=%s outcome=%s",
+	aw_plugin_log("plug-record: build=" AT_VERSION_SHORT " gen=%u vid=%04X pid=%04X class=%02X/%02X/%02X speed=%u layout=%s outcome=%s",
 		      (unsigned)device_gen, (unsigned)seen_vid,
 		      (unsigned)seen_pid, (unsigned)(seen_class >> 16),
 		      (unsigned)((seen_class >> 8) & 0xFF),
@@ -1029,6 +1104,7 @@ static bool tx_eth(const uint8_t *eth, uint32_t len)
 		return false;
 	}
 	ns_tx_seen++;
+	tx_bytes += len; /* v8 upload counter */
 	return true;
 }
 
@@ -1159,6 +1235,15 @@ static void rx_dispatch(const uint8_t *eth, uint32_t len)
 		    dhcp_gateway && src == dhcp_gateway) {
 			ping_replies++;
 			ping_last_ms = g_ms; ping_seen = true;
+			if (ping_send_ms) {
+				uint32_t rtt = g_ms - ping_send_ms;
+				/* A reply to an older ping (seq is
+				 * not matched) must not read as a
+				 * multi-second RTT. */
+				ping_rtt_ms = rtt <= 2000 ?
+					(int32_t)rtt : -1;
+				ping_send_ms = 0;
+			}
 			char s[16];
 			ip_str(src, s);
 			if (ns_log_cap_ping++ < 16)
@@ -1219,11 +1304,22 @@ static bool pump(uint32_t gen, uint32_t ms)
 			if (n)
 				tx_eth(frame, n);
 		}
+		/* v8.2: ui_poll before netstack/guide so a due
+		 * status publish is never queued behind a TX
+		 * drain / netstack log burst in the same pump
+		 * iteration. Safe: ui_poll is plugin-thread
+		 * only, command application (forwarding-off
+		 * latch, reconnect pending) is exactly what
+		 * drain/poll then observe, and facts lag at
+		 * most one 2 ms iteration. */
+		ui_poll(); /* v8: 1 Hz status/cmd, throttled inside */
 		if (g_netstack_enabled) {
 			if (g_ns_stage == 2 || g_ns_stage == 3)
 				netstack_tx_drain();
 			netstack_poll();
 		}
+		guide_probe_poll();
+		guide_poll();
 		if (waited >= ms)
 			return true;
 		sleep_ms(2);
@@ -1313,16 +1409,19 @@ static NsTxSlot ns_tx[NS_TX_SLOTS];
 static volatile bool ns_flush_requested;
 static volatile uint32_t ns_tx_seq;
 static uint32_t ns_walk_last_ms;
-static uint32_t ns_ext_snap_tx, ns_ext_snap_rx; static HANDLE ns_title_seen_handle;
-static volatile uint32_t ns_tx_queued, ns_tx_sent, ns_tx_dropped;
-static volatile uint32_t ns_tx_completed, ns_tx_flushed, ns_tx_failed;
-static volatile uint32_t ns_tx_no_complete;
-static volatile uint32_t ns_tx_fwd_no_complete, ns_attach_seen, ns_capture_seen, ns_walk_found, ns_walk_nearmiss;
+static uint32_t ns_ext_snap_tx, ns_ext_snap_rx, ns_ext_snap_ack; static HANDLE ns_title_seen_handle;
+static volatile uint32_t ns_tx_sent, ns_tx_dropped;
+static volatile uint32_t ns_tx_failed;
+/* v8.2 TX accounting (netstack_core.h): queued/drained/
+ * flushed/depth+highwater/local_only/nat_drop/reply_title/
+ * orig_called/ret0/retNZ/skip_lan_hook. Replaces the dead
+ * completed/no-complete/fwd_no_complete counters. */
+static AtTxAccounting ns_tx_acct;
+static volatile uint32_t ns_attach_seen, ns_capture_seen, ns_walk_found, ns_walk_nearmiss;
 static volatile uint32_t ns_rx_delivered, ns_rx_filtered, ns_rx_no_user;
 /* v5 recovery/capture counters (hook side bumps only). */
 static volatile uint32_t ns_tx_not_forwarded_no_user;
 static volatile uint32_t ns_getlink_original, ns_getlink_merged, ns_getlink_answered;
-static volatile uint32_t ns_xmit_original;
 static volatile uint32_t ns_teardown_count;
 static volatile uint32_t ns_tx_mirrored, ns_rx_revalidate_fail;
 static volatile uint32_t ns_user_evicted, ns_user_evict_race;
@@ -1337,7 +1436,6 @@ static volatile uint32_t ns_getlink_orig_ret;
 static uint32_t ns_probe_ret; /* v7 latched probe-only, hook never writes */
 static bool ns_probe_valid;
 static volatile uint32_t ns_getlink_a0_hist[16]; /* v7 shape histogram */
-static volatile uint32_t ns_xmit_orig_ok, ns_xmit_orig_err;
 static volatile bool ns_eth_up = true;
 static volatile bool ns_eth_down_seen;
 static uint32_t ns_eth_candidate_since_ms;
@@ -1357,9 +1455,14 @@ static void ns_sample_frame(uint8_t dir, const uint8_t *f, uint32_t len)
 	/* v7: do not let LAN FTP bulk consume sample ring (v6 all
 	 * 48 samples identical FTP). Sample control/off-LAN only
 	 * once title identity known. */
+	/* Track 3 opt: classify once; the same result feeds the
+	 * LAN filter below and the stored sample (was two full
+	 * classifies, incl. DHCP option scan, per TX/RX frame).
+	 * Frame is caller-owned and unmutated in between. */
 	{
 		AtFrameInfo sfi;
-		if (at_frame_classify(f, len, &sfi) &&
+		bool classified = at_frame_classify(f, len, &sfi);
+		if (classified &&
 		    ns_nat.cfg.title_ip && ns_nat.cfg.title_mask &&
 		    sfi.dst_ip && !sfi.is_arp && !sfi.is_dhcp &&
 		    !sfi.is_dns && sfi.ip_proto != 1 &&
@@ -1368,11 +1471,11 @@ static void ns_sample_frame(uint8_t dir, const uint8_t *f, uint32_t len)
 		    (sfi.src_ip & ns_nat.cfg.title_mask) ==
 			    (ns_nat.cfg.title_ip & ns_nat.cfg.title_mask))
 			return;
+		uint32_t i = __sync_fetch_and_add(&ns_sample_head, 1) & 127u;
+		ns_samples[i].dir = dir;
+		ns_samples[i].len = (uint16_t)len;
+		ns_samples[i].fi = sfi;
 	}
-	uint32_t i = __sync_fetch_and_add(&ns_sample_head, 1) & 127u;
-	ns_samples[i].dir = dir;
-	ns_samples[i].len = (uint16_t)len;
-	at_frame_classify(f, len, &ns_samples[i].fi);
 } /* saved at claim, teardown restores bit 3 */
 static uint8_t ns_title_mac[6];
 static bool ns_title_mac_valid;
@@ -1415,6 +1518,8 @@ static uint32_t ns_activated_tick, ns_force_check_tick;
 static volatile bool ns_verified_inbound, ns_inbound_seen;
 static bool ns_revert_released; /* F3 release-edge latch */
 static uint32_t ns_tx_data_sent, ns_rx_data_delivered_shell;
+static uint32_t ns_rx_dhcp_ack_delivered_shell; /* DHCP OFFER/ACK path credit */
+static uint32_t ns_title_switch_graces; /* per link-up, capped */
 static volatile bool ns_force_revert, ns_reverted;
 static volatile uint32_t ns_rx_oversize, ns_translate_dropped;
 static uint32_t ns_stageb_start_ms, ns_stageb_last_report_ms;
@@ -2367,7 +2472,11 @@ static void ns_walk_users(const char *why)
 		return;
 	}
 	const uint32_t *base = (const uint32_t *)(uintptr_t)NS_G_NIC_EMAC;
-	for (uint32_t row = 0; row < 8; row++)
+	/* Repeat users0 walks (15 s cadence) register silently:
+	 * full dumps every walk flooded the log (170 KB in 3
+	 * boots). Title-switch/install/link-up walks stay verbose. */
+	bool quiet = !strcmp(why, "stage C active users0");
+	for (uint32_t row = 0; row < (quiet ? 0u : 8u); row++)
 		aw_plugin_log("netstack: walk (%s) g_NicEmac+%02X %08X %08X %08X %08X %08X %08X %08X %08X",
 			why, (unsigned)(row * 0x20),
 			(unsigned)base[row*8], (unsigned)base[row*8+1],
@@ -2387,7 +2496,7 @@ static void ns_walk_users(const char *why)
 		    MmIsAddressValid((const void *)(uintptr_t)obj) &&
 		    MmIsAddressValid((const void *)(uintptr_t)(obj + 0x5C))) {
 			const uint32_t *w = (const uint32_t *)(uintptr_t)obj;
-			for (uint32_t row = 0; row < 3; row++)
+			for (uint32_t row = 0; row < (quiet ? 0u : 3u); row++)
 				aw_plugin_log("netstack: walk (%s) userobj 0x%08X+%02X %08X %08X %08X %08X %08X %08X %08X %08X",
 					why, (unsigned)obj, (unsigned)(row * 0x20),
 					(unsigned)w[row*8], (unsigned)w[row*8+1],
@@ -2407,7 +2516,7 @@ static void ns_walk_users(const char *why)
 				uint32_t before = ns_user_count;
 				if (off == 0x20)
 					ns_register_user(&u);
-				aw_plugin_log("netstack: v5 userobj attach-info at +0x%02X flags 0x%X mask 0x%X ctx 0x%08X recv 0x%08X xcomp 0x%08X link 0x%08X registered %u%s",
+				if (!quiet) aw_plugin_log("netstack: v5 userobj attach-info at +0x%02X flags 0x%X mask 0x%X ctx 0x%08X recv 0x%08X xcomp 0x%08X link 0x%08X registered %u%s",
 					(unsigned)off, (unsigned)u.flags,
 					(unsigned)u.mask, (unsigned)u.ctx,
 					(unsigned)u.recv_cb,
@@ -2455,7 +2564,7 @@ static void ns_walk_users(const char *why)
 			 * list node (above), NicXmit a0 and
 			 * NicAttach args (hook capture). */
 			if (nvisited < 64) visited[nvisited++] = cur;
-			aw_plugin_log("netstack: scan candidate 0x%08X user 0x%08X flags 0x%X mask 0x%X ctx 0x%08X recv 0x%08X xcomp 0x%08X link 0x%08X (not registering: scan source)",
+			if (!quiet) aw_plugin_log("netstack: scan candidate 0x%08X user 0x%08X flags 0x%X mask 0x%X ctx 0x%08X recv 0x%08X xcomp 0x%08X link 0x%08X (not registering: scan source)",
 				(unsigned)cur,
 				(unsigned)u.user, (unsigned)u.flags, (unsigned)u.mask,
 				(unsigned)u.ctx, (unsigned)u.recv_cb,
@@ -2469,7 +2578,7 @@ static void ns_walk_users(const char *why)
 			if (w[9] == 0x1Au || w[9] == 0x14u || w[1] == 0x1Au || w[1] == 0x14u) {
 				if (nvisited < 64) visited[nvisited++] = cur;
 				ns_walk_nearmiss++;
-				aw_plugin_log("netstack: walk near-miss 0x%08X w0 %08X w1 %08X w2 %08X w3 %08X w4 %08X w5 %08X w6 %08X w7 %08X w8 %08X w9 %08X w10 %08X w11 %08X w12 %08X w13 %08X w14 %08X",
+				if (!quiet) aw_plugin_log("netstack: walk near-miss 0x%08X w0 %08X w1 %08X w2 %08X w3 %08X w4 %08X w5 %08X w6 %08X w7 %08X w8 %08X w9 %08X w10 %08X w11 %08X w12 %08X w13 %08X w14 %08X",
 					(unsigned)cur,(unsigned)w[0],(unsigned)w[1],(unsigned)w[2],(unsigned)w[3],(unsigned)w[4],(unsigned)w[5],(unsigned)w[6],(unsigned)w[7],(unsigned)w[8],(unsigned)w[9],(unsigned)w[10],(unsigned)w[11],(unsigned)w[12],(unsigned)w[13],(unsigned)w[14]);
 			}
 		}
@@ -2553,6 +2662,19 @@ static void ns_notify_link_one(uint32_t attach_info, bool active)
 // Every link-up transition re-arms the 120 s auto-revert window.
 static void netstack_set_link(bool active)
 {
+	if (active && ui_user_forwarding_off) {
+		/* v8 Manager "turn anytether off": link stays down
+		 * (hooks pass through, claim kept, session-end
+		 * precedent) until forwarding_on clears the latch;
+		 * poll's replug path then re-links. Log once. */
+		static bool logged;
+		if (!logged) {
+			logged = true;
+			aw_plugin_log("ui: link-up held by user forwarding-off latch");
+		}
+		g_link_active = false;
+		return;
+	}
 	if (!active)
 		ns_activation_failed = false; /* retry next session */
 	if (!g_netstack_active && active) {
@@ -2571,12 +2693,15 @@ static void netstack_set_link(bool active)
 	if (active && g_ns_stage == 3 && !ns_reverted) {
 		ns_activated_tick = ns_tick_ms();
 		ns_force_check_tick = ns_activated_tick;
-		ns_verified_inbound = false;
+		ns_verified_inbound = ui_verified_before_off;
+		ui_verified_before_off = false;
 		ns_inbound_seen = false;
 		ns_revert_extended = false;
 		ns_revert_released = false;
+		ns_title_switch_graces = 0;
 		ns_ext_snap_tx = ns_tx_data_sent;
 		ns_ext_snap_rx = ns_rx_data_delivered_shell;
+		ns_ext_snap_ack = ns_rx_dhcp_ack_delivered_shell;
 		ns_force_revert = aw_file_exists("anytether_force_revert.txt");
 		aw_plugin_log("netstack: v2 stage C auto-revert armed at link-up: %u ms to verified forwarding, force_revert %u",
 			(unsigned)AT_NS_STAGE_C_REVERT_MS,
@@ -2608,7 +2733,7 @@ static void netstack_teardown_revert(void)
 	for (int round = 0; round < 4; round++)
 	for (int i = 0; i < NS_TX_SLOTS; i++)
 		if (__sync_bool_compare_and_swap(&ns_tx[i].state, 2, 0)) {
-			flushed++; ns_tx_flushed++;
+			flushed++; at_tx_acct_flush(&ns_tx_acct);
 		}
 	for (int i = 0; i < NS_TX_SLOTS; i++)
 		if (ns_tx[i].state == 1 || ns_tx[i].state == 2) ready++;
@@ -2837,8 +2962,11 @@ static void ns_stageb_poll(void)
 		uint32_t n = eth_build_icmp_echo(frame, sizeof frame,
 			our_mac, gw_mac, conn_ip, dhcp_gateway, ping_id,
 			(uint16_t)++ns_stageb_ping_seq);
-		if (n && tx_eth(frame, n))
-			ns_stageb_ping_sent++;
+		if (n) {
+			ping_send_ms = g_ms;
+			if (tx_eth(frame, n))
+				ns_stageb_ping_sent++;
+		}
 		aw_plugin_log("netstack: v2 stage B ping gateway seq %u sent %u replies %u own MAC %02X:%02X:%02X:%02X:%02X:%02X",
 			(unsigned)ns_stageb_ping_seq,
 			(unsigned)ns_stageb_ping_sent,
@@ -2977,6 +3105,7 @@ static void netstack_poll(void)
 				ns_revert_released = false;
 				ns_ext_snap_tx = ns_tx_data_sent;
 				ns_ext_snap_rx = ns_rx_data_delivered_shell;
+				ns_ext_snap_ack = ns_rx_dhcp_ack_delivered_shell;
 				if (ns_eth_down_seen &&
 				    g_ms - ns_eth_down_since_ms >= 5000u &&
 				    g_netstack_active && !ns_reverted) {
@@ -3002,7 +3131,7 @@ static void netstack_poll(void)
 	if (ns_title_handle && MmIsAddressValid((const void *)ns_title_handle)) {
 		HANDLE cur_title = *ns_title_handle;
 		if (ns_title_seen_handle && cur_title &&
-		    cur_title != ns_title_seen_handle && ns_user_count) {
+		    cur_title != ns_title_seen_handle) {
 			aw_plugin_log("netstack: v7.1 title switch, unregistering %u stale user(s)",
 				      (unsigned)ns_user_count);
 			if (ns_lock_acquire()) {
@@ -3010,12 +3139,53 @@ static void netstack_poll(void)
 				ns_lock_release();
 			}
 			ns_link_notified = false;
-			ns_verified_inbound = false;
-			ns_inbound_seen = false;
+			/* Verified/inbound credit is about the
+			 * forwarding path, not the title: clearing
+			 * it here made opening the Manager (a title
+			 * switch, v8 log 1121) wipe Aurora's
+			 * verified credit and guarantee the 120 s
+			 * auto-revert under the panel. Preserve it;
+			 * eth-up/session-end still clear it. */
 			ns_revert_released = false;
 			ns_notify_pending_count = 0;
 			ns_title_mac_valid = false;
 			ns_read_title_mac();
+			/* Manager/title transition (v8 log 1121):
+			 * re-register the new title's user NOW
+			 * instead of waiting out the 60 s walk
+			 * throttle with users=0 (rx no-user=7),
+			 * and re-arm the revert window (capped)
+			 * so the panel is not reverted under the
+			 * user before its stack generates
+			 * traffic. Force-revert gets no grace. */
+			if (g_netstack_active && g_link_active &&
+			    !ns_reverted) {
+				ns_walk_last_ms = g_ms;
+				ns_walk_users("title switch");
+				if (ns_user_count) {
+					ns_link_notified = false;
+					ns_notify_link(true);
+				}
+				if (at_ns_title_switch_grace(
+					    g_netstack_active,
+					    g_link_active,
+					    ns_verified_inbound,
+					    ns_force_revert,
+					    ns_title_switch_graces)) {
+					ns_title_switch_graces++;
+					ns_activated_tick = ns_tick_ms();
+					ns_revert_extended = false;
+					ns_ext_snap_tx = ns_tx_data_sent;
+					ns_ext_snap_rx =
+						ns_rx_data_delivered_shell;
+					ns_ext_snap_ack =
+						ns_rx_dhcp_ack_delivered_shell;
+					aw_plugin_log("netstack: title-switch revert grace %u/%u, window re-armed users %u",
+						      (unsigned)ns_title_switch_graces,
+						      (unsigned)AT_NS_TITLE_SWITCH_GRACE_MAX,
+						      (unsigned)ns_user_count);
+				}
+			}
 		}
 		if (cur_title)
 			ns_title_seen_handle = cur_title;
@@ -3081,15 +3251,22 @@ static void netstack_poll(void)
 				ns_revert_extended = false;
 				ns_ext_snap_tx = ns_tx_data_sent;
 				ns_ext_snap_rx = ns_rx_data_delivered_shell;
+				ns_ext_snap_ack = ns_rx_dhcp_ack_delivered_shell;
 				if (release)
 					ns_activated_tick = now_tick;
 				aw_plugin_log("netstack: v7.3 revert-clock release %u, verified/extension reset",
 					      (unsigned)release);
 			}
 			ns_revert_released = release;
-			if (!release && !ns_force_revert &&
+			if (!at_ns_revert_clock_runs(g_ns_link_ready,
+						     release,
+						     ns_force_revert) &&
 			    !ns_verified_inbound)
-				ns_activated_tick = now_tick; /* hold */
+				ns_activated_tick = now_tick; /* hold:
+				 * activation may precede CONNECTED
+				 * while Ethernet-in/LAN title IP;
+				 * that time must not consume the
+				 * 120 s window (v8 log 1040-1122) */
 		}
 		if (now_tick - ns_force_check_tick >= 5000u) {
 			ns_force_check_tick = now_tick;
@@ -3103,11 +3280,12 @@ static void netstack_poll(void)
 		if (at_ns_revert_due(ns_activated_tick, now_tick,
 				     ns_verified_inbound && !ns_force_revert) &&
 		    !ns_force_revert && !ns_revert_extended &&
-		    at_ns_extension_credit(ns_ext_snap_tx,
+		    (at_ns_extension_credit(ns_ext_snap_tx,
 					   ns_tx_data_sent,
 					   ns_ext_snap_rx,
-					   ns_rx_data_delivered_shell)) {
-			/* R9 data only */
+					   ns_rx_data_delivered_shell) ||
+	     ns_rx_dhcp_ack_delivered_shell > ns_ext_snap_ack)) {
+			/* Data or delivered title DHCP ACK */
 			/* v7: real NAT/DHCP traffic but not yet verified
 			 * (e.g. DNS out, reply pending) — one 120 s
 			 * extension instead of reverting mid-test. Force
@@ -3143,9 +3321,11 @@ static void netstack_poll(void)
 	    !ns_link_cycle_up_at_ms &&
 	    !ns_reverted && !ns_activation_failed)
 		netstack_set_link(true); /* v7.1: cycle down not undone */
-	if (g_netstack_active && g_link_active && ns_user_count == 0 &&
-	    g_ms - ns_last_status_log_ms >= 10000u) {
-		if (g_ms - ns_walk_last_ms >= 60000u) { ns_walk_last_ms = g_ms; ns_walk_users("stage C active users0"); }
+	if (at_ns_users0_walk_due(ns_walk_last_ms, g_ms,
+				  g_netstack_active && g_link_active,
+				  ns_user_count)) {
+		ns_walk_last_ms = g_ms;
+		ns_walk_users("stage C active users0");
 		if (ns_user_count > 0) {
 			aw_plugin_log("netstack: v3 user(s) appeared while ACTIVE, re-notifying link");
 			ns_link_notified = false;
@@ -3169,6 +3349,1732 @@ static void netstack_poll(void)
 		netstack_log_status("stage C periodic");
 	}
 }
+/* ---- v8 interface: status publish, commands, toasts, probe ----
+ * Plugin thread only (pump / park / main / safe-mode loops),
+ * never a DPC or forwarding hook. Everything here is behind
+ * flag files, all default OFF:
+ *   anytether_ui.txt          status publish + command poll
+ *   anytether_toast.txt       toast transitions (call itself
+ *                             compile-guarded, see below)
+ *   anytether_guide_probe.txt read-only Guide/XAM probe, once
+ * Deleting anytether_ui.txt and rebooting returns the plugin
+ * to v7.3 behaviour; the Manager title is a separate .xex and
+ * cannot affect forwarding. Publish is 1 Hz atomic
+ * (aw_write_file_atomic) with an immediate publish on state
+ * change or command ack, per status.h. */
+/* UI files live in the plugin home dir only (beside the log):
+ * one NtCreateFile per check instead of a 6-dir sweep in the
+ * pump, and a stale copy in another dir can never shadow the
+ * live status/command file. */
+static bool ui_flag_cached(const char *name, uint32_t *last_check,
+			   bool *cached, bool *first)
+{
+	uint32_t now = ns_tick_ms(); /* v8.2 real clock */
+	if (*first || now - *last_check >= 5000) {
+		*first = false;
+		*last_check = now;
+		*cached = aw_file_exists_home(name);
+	}
+	return *cached;
+}
+
+static bool ui_enabled(void)
+{
+	/* Latched for the boot: checked every 5 s for the first
+	 * 120 s (drive-mount lag), then never again. Flag absent
+	 * therefore costs zero file I/O after boot, which is the
+	 * v7.3-behaviour guarantee; enabling/disabling the UI is
+	 * create/delete + reboot, as documented. */
+	static uint32_t last_check, first_check_ms;
+	static bool cached, first = true, decided;
+	if (decided)
+		return cached;
+	if (first)
+		first_check_ms = ns_tick_ms();
+	if (ui_flag_cached("anytether_ui.txt", &last_check,
+			   &cached, &first)) {
+		decided = true;
+		return true;
+	}
+	if (ns_tick_ms() - first_check_ms >= 120000)
+		decided = true;
+	return false;
+}
+
+static AtStatusTracker ui_tracker;
+static bool ui_tracker_ready;
+static uint32_t ui_boot_id;
+static uint32_t ui_last_poll_real_ms;
+static uint32_t ui_last_publish_real_ms;
+static bool ui_have_published;
+/* v8.2 publish counters (real clock): mirrored into
+ * diag_publish_* and the 60 s log summary. */
+static uint32_t ui_publish_count, ui_publish_fail;
+static uint32_t ui_publish_gap_max_ms, ui_publish_write_max_ms;
+static uint32_t ui_publish_summary_real_ms;
+static AtStatusSnapshot ui_prev_snap;
+static bool ui_have_prev;
+static uint32_t ui_last_cmd_seq;
+static AtStatusCommand ui_last_cmd;
+static AtStatusCommandResult ui_last_cmd_result;
+static AtStatusState ui_prev_state;
+static bool ui_have_prev_state;
+static uint32_t ui_last_toast_real_ms;
+
+/* Toasts: XNotifyQueueUI is xam.xex ordinal 656, called by
+ * JRPC-style tooling as (type, 0xFF, 2, wide message) on
+ * 17559 (AnyWiFi360 docs/toast-research.md). The exact type
+ * value for a plain text toast is NOT verified from a primary
+ * source, and a toast was a plug-freeze suspect in AnyWiFi360
+ * v25, so the call is compile-guarded OFF in this build: the
+ * flag, transition detection, throttle and resolve all run
+ * and log, but nothing is queued until a throwaway-title
+ * proof pins the prototype and AT_UI_TOAST_CALL is set to 1
+ * in a rebuild. anytether_toast.txt alone cannot fire it. */
+#define AT_UI_TOAST_CALL 0
+#define AT_UI_TOAST_TYPE 0u /* unverified: see above */
+static void ui_toast(const char *ascii)
+{
+	static uint32_t last_check;
+	static bool cached, first = true;
+	if (!ui_flag_cached("anytether_toast.txt", &last_check,
+			    &cached, &first))
+		return;
+	uint32_t now = ns_tick_ms();
+	if (ui_last_toast_real_ms &&
+		now - ui_last_toast_real_ms < 10000)
+		return; /* throttle: at most one per 10 s */
+	ui_last_toast_real_ms = now ? now : 1;
+	aw_plugin_log("ui: toast \"%s\" (flag on, call %s)", ascii,
+		      AT_UI_TOAST_CALL ? "enabled" :
+					 "compile-guarded off");
+#if AT_UI_TOAST_CALL
+	{
+		static void *fn_queue;
+		static bool resolved;
+		uint16_t wide[64];
+		uint32_t i;
+		if (!resolved) {
+			HANDLE xam = 0;
+			resolved = true;
+			if (XexGetModuleHandle("xam.xex", &xam) == 0 &&
+			    xam)
+				XexGetProcedureAddress(xam, 656,
+						       &fn_queue);
+			aw_plugin_log("ui: XNotifyQueueUI resolve -> 0x%08X",
+				      (unsigned)(uint32_t)(uintptr_t)fn_queue);
+		}
+		if (!fn_queue)
+			return;
+		for (i = 0; i + 1 < 64 && ascii[i]; i++)
+			wide[i] = (uint16_t)(uint8_t)ascii[i];
+		wide[i] = 0;
+		typedef uint32_t (*QueueUI)(uint32_t, uint32_t,
+					    uint32_t,
+					    const uint16_t *);
+		((QueueUI)fn_queue)(AT_UI_TOAST_TYPE, 0xFFu, 2u, wide);
+	}
+#endif
+}
+
+/* Why Stage C forwarding cannot carry traffic, for status
+ * honesty: guard-disabled and auto-reverted boots rendered
+ * ONLINE in v8 (log lines 700/805/807, 1189) because the
+ * phone link alone was verified. */
+static AtStatusForwardingBlocked ui_forwarding_blocked(void)
+{
+	if (g_ns_stage != 3)
+		return AT_STATUS_FWD_BLOCKED_NONE;
+	if (ns_reverted)
+		return AT_STATUS_FWD_BLOCKED_REVERTED;
+	if (!g_netstack_enabled || g_ns_boot_disabled ||
+	    g_ns_safe_mode || ui_safe_mode)
+		return AT_STATUS_FWD_BLOCKED_GUARD;
+	if (ns_activation_failed && !g_netstack_active)
+		return AT_STATUS_FWD_BLOCKED_ACTIVATION_FAILED;
+	return AT_STATUS_FWD_BLOCKED_NONE;
+}
+
+/* Explicit user retry (reconnect / turn on) after auto-revert:
+ * clear the latch and let netstack_poll re-activate through
+ * the normal Gate1 path, with a fresh 120 s verified window
+ * armed at link-up. The latch exists to restore pass-through
+ * when nobody is watching; a user in the Manager pressing
+ * retry is watching, and the window re-arms, so a still-dead
+ * path reverts again. Guard/activation failure cannot be
+ * retried this way (reboot). Also resets the revert clock
+ * when forwarding is active but unverified, so reconnect
+ * pressed at t+100 s in the Manager does not revert at
+ * t+120 s under the user. */
+static void ui_rearm_forwarding(const char *why)
+{
+	if (ns_reverted) {
+		ns_reverted = false;
+		ns_activation_failed = false;
+		ns_verified_inbound = false;
+		ns_inbound_seen = false;
+		aw_plugin_log("ui: %s re-arms forwarding after auto-revert (explicit user retry)", why);
+	}
+	if (g_netstack_active && g_link_active &&
+	    !ns_verified_inbound) {
+		ns_activated_tick = ns_tick_ms();
+		ns_revert_extended = false;
+		ns_ext_snap_tx = ns_tx_data_sent;
+		ns_ext_snap_rx = ns_rx_data_delivered_shell;
+		ns_ext_snap_ack = ns_rx_dhcp_ack_delivered_shell;
+	}
+}
+
+static void ui_apply_command(const AtStatusCommandRequest *req)
+{
+	AtStatusCommandResult result = AT_STATUS_CMD_RESULT_OK;
+	switch (req->cmd) {
+	case AT_STATUS_CMD_RECONNECT:
+		if (!device_present ||
+		    ui_session_phase == UI_PHASE_NONE ||
+		    ui_session_phase == UI_PHASE_CONFIG ||
+		    ui_session_phase == UI_PHASE_RNDIS ||
+		    ui_session_phase == UI_PHASE_DHCP ||
+		    (ui_parked && !ui_park_rerunnable))
+			result = AT_STATUS_CMD_RESULT_REJECTED;
+		else {
+			ui_reconnect_pending = true;
+			/* Reconnect is also the forwarding
+			 * retry after auto-revert (unless the
+			 * user latch is off by choice). */
+			if (!ui_user_forwarding_off)
+				ui_rearm_forwarding("reconnect");
+		}
+		break;
+	case AT_STATUS_CMD_FORWARDING_OFF:
+		if (g_link_active && ns_verified_inbound)
+			ui_verified_before_off = true;
+		ui_user_forwarding_off = true;
+		if (g_netstack_active && g_link_active)
+			netstack_set_link(false);
+		break;
+	case AT_STATUS_CMD_FORWARDING_ON:
+		/* Reject when nothing can re-link this boot
+		 * (boot guard, safe mode, failed activation):
+		 * acking OK there leaves the panel saying "not
+		 * active yet" forever (v8 log 807/809). The
+		 * auto-revert latch is the exception: turn-on is
+		 * the explicit user retry and re-arms it. */
+		if (!g_netstack_enabled || g_ns_stage != 3 ||
+		    g_ns_boot_disabled || g_ns_safe_mode ||
+		    ui_safe_mode ||
+		    (ns_activation_failed && !g_netstack_active &&
+		     !ns_reverted))
+			result = AT_STATUS_CMD_RESULT_REJECTED;
+		else {
+			ui_user_forwarding_off = false;
+			ui_rearm_forwarding("turn on");
+		}
+		break;
+	default:
+		result = AT_STATUS_CMD_RESULT_REJECTED;
+		break;
+	}
+	ui_last_cmd_seq = req->seq;
+	ui_last_cmd = req->cmd;
+	ui_last_cmd_result = result;
+	aw_plugin_log("ui: command %s seq %u -> %s", at_status_cmd_name(req->cmd),
+		      (unsigned)req->seq,
+		      at_status_cmd_result_name(result));
+	breadcrumb_ex(result == AT_STATUS_CMD_RESULT_OK ?
+			      "ui command accepted" :
+			      "ui command rejected", false);
+}
+
+static void ui_poll(void)
+{
+	/* v8.2: UI cadence on the real clock. g_ms is
+	 * sleep-counted, so publish/poll intervals slipped
+	 * seconds behind log/USB work and the Manager's
+	 * real-time stale check fired on a healthy link.
+	 * Snapshot facts still use g_ms (f.now_ms below). */
+	uint32_t now_real = ns_tick_ms();
+	if (ui_last_poll_real_ms &&
+		now_real - ui_last_poll_real_ms < 250)
+		return;
+	ui_last_poll_real_ms = now_real ? now_real : 1;
+	if (!ui_enabled()) {
+		/* Log snapshot still runs (not UI-gated), after
+		 * the (skipped) publish: see below. */
+		goto log_snapshot;
+	}
+	if (!ui_tracker_ready) {
+		uint64_t t = 0;
+		uint32_t tb;
+		KeQuerySystemTime(&t);
+		/* Timebase + tick mixed in: a repeated wall clock
+		 * (dead RTC) must not repeat boot_id, or last
+		 * boot's command file would replay as new. */
+		__asm__ volatile("mftb %0" : "=r"(tb));
+		ui_boot_id = (uint32_t)(t >> 32) ^ (uint32_t)t ^
+			     tb ^ (g_ms << 16) ^ g_ms;
+		if (!ui_boot_id)
+			ui_boot_id = 1;
+		at_status_tracker_init(&ui_tracker, ui_boot_id);
+		ui_tracker_ready = true;
+		aw_plugin_log("ui: anytether_ui.txt present, status publish on (boot_id %u)",
+			      (unsigned)ui_boot_id);
+	}
+
+	/* Command poll (1 Hz: same cadence as publish). */
+	static uint32_t last_cmd_poll_real_ms;
+	bool cmd_acked = false;
+	/* No command poll before the first status publish: a
+	 * command naming this boot_id cannot legitimately exist
+	 * yet, so anything on disk is a previous boot's file. */
+	if (ui_have_published &&
+	    now_real - last_cmd_poll_real_ms >= 1000) {
+		last_cmd_poll_real_ms = now_real;
+		static char cmd_buf[AT_STATUS_CMD_TEXT_CAP];
+		uint32_t n = aw_read_file_home(AT_STATUS_CMD_FILE_NAME,
+					  cmd_buf, sizeof cmd_buf - 1);
+		if (n) {
+			AtStatusCommandRequest req;
+			cmd_buf[n] = '\0';
+			if (at_status_cmd_parse(cmd_buf, n, &req) &&
+			    at_status_cmd_is_new(&req, ui_boot_id,
+						 ui_last_cmd_seq)) {
+				if (at_status_cmd_is_fresh(&req, g_ms)) {
+					ui_apply_command(&req);
+				} else {
+					/* Stale intent first seen
+					 * long after it was sent:
+					 * ack as ignored so the
+					 * panel says try again,
+					 * never apply it late. */
+					ui_last_cmd_seq = req.seq;
+					ui_last_cmd = req.cmd;
+					ui_last_cmd_result =
+						AT_STATUS_CMD_RESULT_IGNORED_STALE;
+					aw_plugin_log("ui: command %s seq %u expired (based_on %u now %u), ignored",
+						      at_status_cmd_name(req.cmd),
+						      (unsigned)req.seq,
+						      (unsigned)req.based_on_ms,
+						      (unsigned)g_ms);
+				}
+				cmd_acked = true;
+			}
+		}
+	}
+
+	AtStatusFacts f;
+	memset(&f, 0, sizeof f);
+	f.now_ms = g_ms;
+	f.uptime_s = g_ms / 1000;
+	f.device_present = device_present;
+	f.config_done = config_done;
+	f.rndis_found = ui_rndis_found;
+	f.rndis_ready = ui_rndis_ready;
+	f.dhcp_state = dhcp_state;
+	f.gw_mac_known = gw_mac_known;
+	f.ping_seen = ping_seen;
+	f.ping_last_ms = ping_last_ms;
+	f.link_ready = g_ns_link_ready;
+	f.phone_fresh = ns_phone_fresh_now();
+	f.ctrl_dead = ctrl_dead;
+	f.tx_dead = tx_dead;
+	f.error = (AtStatusReason)ui_error_reason;
+	f.safe_mode = ui_safe_mode || g_ns_safe_mode;
+	f.plugin_disabled = plugin_disabled();
+	f.vid = (uint16_t)seen_vid;
+	f.pid = (uint16_t)seen_pid;
+	memcpy(f.mac, our_mac, 6);
+	f.plugin_ip = conn_ip;
+	f.title_ip = ns_nat.cfg.title_ip;
+	f.title_phone_ip = ns_nat.cfg.title_phone_ip;
+	f.gateway = dhcp_gateway;
+	f.dns = dhcp_dns;
+	f.dhcp_ack_seen = dhcp_ack_seen;
+	f.dhcp_ack_ms = dhcp_ack_ms;
+	f.dhcp_lease_s = dhcp_lease_s;
+	f.ping_gw_ms = ping_seen && g_ms - ping_last_ms < 30000 ?
+			       ping_rtt_ms : -1;
+	f.ping_internet_ms = -1; /* no internet probe yet */
+	f.down_counter32 = rx_bytes;
+	f.up_counter32 = tx_bytes;
+	f.session_gen = ui_counter_gen;
+	f.nat_sessions = ns_nat_inited ?
+				 at_nat_mapping_count(&ns_nat) : 0;
+	f.reconnects = add_count ? add_count - 1 : 0;
+	f.forwarding_blocked = ui_forwarding_blocked();
+	f.forwarding_enabled = g_netstack_enabled &&
+			       g_ns_stage == 3 &&
+			       !ui_user_forwarding_off &&
+			       f.forwarding_blocked ==
+				       AT_STATUS_FWD_BLOCKED_NONE;
+	f.forwarding_active = g_netstack_active && g_link_active;
+	f.stage = g_ns_stage;
+	f.phone_name = NULL; /* VID default: Samsung/USB phone */
+	f.last_cmd_seq = ui_last_cmd_seq;
+	f.last_cmd = ui_last_cmd;
+	f.last_cmd_result = ui_last_cmd_result;
+	f.diag.rx_frames = rx_frames;
+	f.diag.tx_frames = ns_tx_sent;
+	f.diag.tx_dropped = ns_tx_dropped;
+	f.diag.nat_forwarded = ns_nat.tx_nat_forwarded;
+	f.diag.nat_delivered = ns_nat.rx_data_delivered;
+	f.diag.nat_no_mapping = ns_nat.rx_no_mapping;
+	f.diag.verified_inbound = ns_verified_inbound;
+	{
+		AwAtomicStats ast;
+		aw_atomic_stats(&ast);
+		f.diag.publish_count = ui_publish_count;
+		f.diag.publish_fail = ui_publish_fail;
+		f.diag.publish_rename_fail = ast.rename_fail;
+		f.diag.publish_fallback = ast.fallback;
+		f.diag.publish_gap_max_ms = ui_publish_gap_max_ms;
+		f.diag.publish_write_max_ms = ui_publish_write_max_ms;
+	}
+
+	AtStatusSnapshot snap;
+	at_status_build(&ui_tracker, &f, &snap);
+
+	/* Toast transitions: ONLINE, and disconnect from ONLINE. */
+	if (ui_have_prev_state && snap.state != ui_prev_state) {
+		if (snap.state == AT_STATUS_ONLINE)
+			ui_toast("AnyTether360: online through your phone");
+		else if (snap.reason ==
+			 AT_STATUS_REASON_FORWARDING_REVERTED)
+			ui_toast("AnyTether360: forwarding stopped, open Manager to retry");
+		else if (ui_prev_state == AT_STATUS_ONLINE)
+			ui_toast("AnyTether360: phone disconnected");
+	}
+	ui_prev_state = snap.state;
+	ui_have_prev_state = true;
+
+	if (cmd_acked ||
+	    at_status_should_publish(ui_have_prev ? &ui_prev_snap : NULL,
+				     &snap, ui_last_publish_real_ms,
+				     ui_have_published, now_real)) {
+		/* Failure backoff: a failed publish stays "due"
+		 * and state-change publishing would otherwise
+		 * retry file I/O at 4 Hz in the pump forever. */
+		static uint32_t last_attempt_real_ms;
+		static bool attempt_failed;
+		if (!attempt_failed ||
+		    now_real - last_attempt_real_ms >= 1000) {
+			static char text[AT_STATUS_TEXT_CAP];
+			uint32_t write_start = ns_tick_ms();
+			uint32_t len = at_status_serialize(&snap, text,
+							   sizeof text);
+			last_attempt_real_ms = now_real;
+			if (len &&
+			    aw_write_file_atomic_home_noflush(
+				    AT_STATUS_FILE_NAME, text, len)) {
+				uint32_t write_ms = ns_tick_ms() - write_start;
+				if (write_ms > ui_publish_write_max_ms)
+					ui_publish_write_max_ms = write_ms;
+				if (ui_have_published) {
+					uint32_t gap = now_real -
+						ui_last_publish_real_ms;
+					if (gap > ui_publish_gap_max_ms)
+						ui_publish_gap_max_ms = gap;
+				}
+				ui_publish_count++;
+				ui_last_publish_real_ms = now_real;
+				ui_have_published = true;
+				ui_prev_snap = snap;
+				ui_have_prev = true;
+				attempt_failed = false;
+			} else {
+				ui_publish_fail++;
+				attempt_failed = true;
+			}
+		}
+	}
+	/* 60 s publish summary: the counters that explain
+	 * suspect/stale episodes without a Manager. */
+	if (now_real - ui_publish_summary_real_ms >= 60000) {
+		AwAtomicStats ast;
+		ui_publish_summary_real_ms = now_real;
+		aw_atomic_stats(&ast);
+		aw_plugin_log("ui: publish summary count %u fail %u rename_ok %u rename_fail %u fallback %u gap_max %u write_max %u",
+			(unsigned)ui_publish_count,
+			(unsigned)ui_publish_fail,
+			(unsigned)ast.rename_ok,
+			(unsigned)ast.rename_fail,
+			(unsigned)ast.fallback,
+			(unsigned)ui_publish_gap_max_ms,
+			(unsigned)ui_publish_write_max_ms);
+	}
+log_snapshot:
+	/* Log snapshot is NOT UI-flag gated: RETR of the live
+	 * log hits sharing violations (FTP 550 Error 5) while
+	 * the plugin appends per line, flag on or off. The
+	 * snapshot is atomically replaced at most every 15 s
+	 * and only when new lines arrived. v8.2: after the
+	 * status publish, so an 8 KB snapshot write can
+	 * never delay a due publish in the same poll. */
+	{
+		static uint32_t last_snapshot_real_ms;
+		if (now_real - last_snapshot_real_ms >= 15000) {
+			last_snapshot_real_ms = now_real;
+			aw_log_snapshot_write();
+		}
+	}
+}
+
+/* Guide spike, stage 0 (research route (a)): READ-ONLY probe,
+ * flag-gated, runs once after 60 s uptime (hud loaded, past
+ * title load). Resolves xam ordinals 714/745/421/420/656 and
+ * asks for the hud.xex module handle, logging addresses only.
+ * NO hooking, NO patching, NO hud memory dereference: walking
+ * hud's import directory to find its IAT thunks is stage 1
+ * and needs its own console session (PeerSlop already patches
+ * the Guide; thunk targets must be compared against these
+ * xam export addresses before anything is touched). See
+ * docs/v8-ui.md for the staged plan. */
+/* Defined with the Guide spike below; old-probe precedence
+ * (P1): anytether_guide.txt present (any content, incl.
+ * off/invalid) wins and the old probe never runs; the old
+ * read-only probe only runs when the new flag is absent. */
+static bool guide_flag_present;
+static bool guide_flag_latched;
+static void guide_probe_poll(void)
+{
+	static bool done;
+	if (done || g_ms < 60000)
+		return;
+	/* One check at 60 s, flag or not: create + reboot is the
+	 * documented flow, and an absent flag must not cost a
+	 * file check every 5 s for the whole boot. */
+	done = true;
+	if (guide_flag_latched && guide_flag_present) {
+		aw_plugin_log("guide-probe: suppressed, anytether_guide.txt takes precedence over anytether_guide_probe.txt");
+		return;
+	}
+	if (ui_safe_mode || g_ns_safe_mode) {
+		aw_plugin_log("guide-probe: suppressed, safe mode never probes/installs guide hooks");
+		return;
+	}
+	if (!aw_file_exists_home("anytether_guide_probe.txt"))
+		return;
+	aw_plugin_log("guide-probe: anytether_guide_probe.txt present, read-only probe (no hooking/patching)");
+	HANDLE xam = 0;
+	uint32_t st = XexGetModuleHandle("xam.xex", &xam);
+	aw_plugin_log("guide-probe: xam.xex handle status %u handle 0x%08X",
+		      (unsigned)st, (unsigned)(uint32_t)(uintptr_t)xam);
+	static const uint32_t ordinals[] = { 714, 745, 421, 420, 656 };
+	if (st == 0 && xam) {
+		for (uint32_t i = 0; i < 5; i++) {
+			void *addr = 0;
+			NTSTATUS pst = XexGetProcedureAddress(
+				xam, ordinals[i], &addr);
+			aw_plugin_log("guide-probe: xam@%u status 0x%08X addr 0x%08X",
+				      (unsigned)ordinals[i],
+				      (unsigned)pst,
+				      (unsigned)(uint32_t)(uintptr_t)addr);
+		}
+	}
+	HANDLE hud = 0;
+	st = XexGetModuleHandle("hud.xex", &hud);
+	aw_plugin_log("guide-probe: hud.xex handle status %u handle 0x%08X (expected base 0x913E0000 on 17559; not dereferenced)",
+		      (unsigned)st, (unsigned)(uint32_t)(uintptr_t)hud);
+	aw_plugin_log("guide-probe: done. PeerSlop coexistence (hud IAT state) is stage 1, not probed here.");
+	breadcrumb_ex("guide probe done - see log", true);
+}
+
+
+/* ---- Track 1 Guide row spike: anytether_guide.txt ----
+ * Staged modes from flag content (plugin/src/guide.h):
+ * probe(1) read-only resolve+scan, row(2) intercept+log+chain,
+ * panel(3) suppress xam@421 WMC launch -> Metro panel model.
+ * Flag is parsed ONCE at boot and latched (P1): absent/
+ * invalid/off = off with zero guide file I/O for the rest of
+ * the boot; creating/editing it mid-boot never arms hooks
+ * (reboot to apply). When enabled the flag is re-read at
+ * 1 Hz for instant disable ONLY: deleting it, writing 0 or
+ * changing the mode disables (thunks restored, panel closed,
+ * guard cleared, latched off until reboot); it can never
+ * escalate or re-arm. Safe mode never installs (P0-6).
+ * Patching only after 30 s settle + title handle stable 10 s
+ * (never during a title transition), only stock-attributable
+ * hud import thunks, boot-guarded by anytether_guide_guard.txt
+ * (strikes + freeze blacklist). Hooks run on hud's thread:
+ * counters/args/pending flags only, never log or file I/O;
+ * guide_poll (plugin thread) does all logging and actions. */
+/* Effective mode: written on the plugin thread, read in
+ * hook context on hud's thread, hence volatile (P1). */
+static volatile AtGuideMode guide_mode;
+/* Requested mode latched from the flag at boot. The 1 Hz
+ * re-read compares against THIS, never the effective
+ * mode: a blacklist downgrade (panel requested, row
+ * effective) otherwise reads its own unchanged flag as a
+ * mode change and self-disables within a second (P1). */
+static AtGuideMode guide_requested_mode;
+static bool guide_decided;     /* latched off or enabled */
+static bool guide_latched_off;
+static uint32_t guide_last_flag_ms;
+static uint32_t guide_last_poll_ms, guide_enabled_ms;
+static AtGuideGuard guide_guard;
+static bool guide_probe_done, guide_patched, guide_stable_cleared;
+static uint32_t guide_probe_attempts, guide_next_probe_ms;
+static bool guide_ever_installed; /* park-resident latch (P0-6) */
+static uint32_t guide_patched_ms, guide_exercised_ms;
+static bool guide_exercised_this_boot;
+static HANDLE guide_title_seen;
+static uint32_t guide_title_stable_ms;
+static AtGuidePanel guide_panel;
+static bool guide_panel_ready;
+static AtGuideInputEdges guide_input_edges;
+static uint32_t guide_pad_index;
+static uint32_t guide_last_cmd_seq;
+static volatile bool guide_ui_active; /* poller-refreshed */
+/* Panel readiness (P1): no overlay draw backend exists
+ * yet (VdSwap prologue unpinned, overlay_draw_ok=0) and
+ * no input-swallow hook exists (poller mask only, A would
+ * double-act). Both stay false until those land and are
+ * console-proven; the suppress + panel-open gates read
+ * them, so panel mode currently logs + chains exactly
+ * like row and can never strand the user on a dead row. */
+static volatile bool guide_overlay_ready;
+static volatile bool guide_input_ready;
+/* Guard persist owed/backoff state (P1, guide_poll). */
+static uint32_t guide_persist_failures;
+static uint32_t guide_persist_last_try_ms;
+static uint32_t guide_persist_owed; /* 0 none 1 exercised 2 stable */
+static uint32_t guide_install_deferrals; /* Guide-open defers */
+static uint32_t guide_xam_base, guide_xam_size;
+
+#define GUIDE_WATCH_N AT_GUIDE_WATCH_COUNT
+static const uint32_t guide_ordinals[GUIDE_WATCH_N] = {
+	AT_GUIDE_ORD_MSG_BOX, AT_GUIDE_ORD_UNKNOWN_745,
+	AT_GUIDE_ORD_WMC_FALLBACK
+};
+static uint32_t guide_stock[GUIDE_WATCH_N]; /* resolved xam addrs */
+static volatile uint32_t guide_chain[GUIDE_WATCH_N];
+static volatile uint32_t guide_hits[GUIDE_WATCH_N];
+static volatile uint32_t guide_suppressed_hits;
+static volatile bool guide_open_pending;
+static AtGuideHitRing guide_hit_ring;
+static bool guide_hit_ring_ready;
+static AtGuideActionQueue guide_action_queue;
+static uint32_t guide_hits_logged[GUIDE_WATCH_N];
+
+typedef struct {
+	uint32_t site;	 /* hud thunk address patched */
+	uint32_t ordinal;
+	uint32_t orig[2]; /* lis/ori words to restore */
+	bool live;
+} GuidePatch;
+static GuidePatch guide_patches[GUIDE_WATCH_N * AT_GUIDE_MAX_SITES];
+static uint32_t guide_patch_count;
+
+/* Hook context (hud thread): counters + hit ring ONLY.
+ * No log, no file I/O, no command execution (P0-5); the
+ * plugin thread drains the ring and logs discriminators.
+ * Suppress only on the pinned Guide-open caller/args
+ * signature (P0-3); unpinned = log + chain. */
+/* 12 args: r3-r10 + 4 stack args. 714 takes 9, so an
+ * 8-arg hook would corrupt its overlapped pointer on the
+ * chain call. >12 args / float / 64-bit returns for the
+ * unidentified 745/421 stay a stated row-mode unknown:
+ * if either takes >12 args, float args (f1-f13), a 64-bit
+ * or float return, this integer-only hook would corrupt
+ * the call. Guards until row logs identify them: 714/745
+ * ALWAYS log + chain (suppress decide refuses non-421),
+ * and 421 suppresses only on the pinned signature with
+ * overlay+input readiness -- currently never. Row mode
+ * itself is the identification step and is boot-guarded
+ * (strike/blacklist) for exactly this unknown. */
+static uint32_t guide_hook_common(uint32_t idx, uint32_t caller,
+				  uint32_t a0, uint32_t a1, uint32_t a2,
+				  uint32_t a3, uint32_t a4, uint32_t a5,
+				  uint32_t a6, uint32_t a7, uint32_t a8,
+				  uint32_t a9, uint32_t a10, uint32_t a11)
+{
+	AtGuideSuppressContext ctx;
+	ctx.mode = guide_mode;
+	ctx.ordinal = guide_ordinals[idx];
+	ctx.guide_ui_active = guide_ui_active;
+	ctx.overlay_ready = guide_overlay_ready;
+	ctx.input_ready = guide_input_ready;
+	ctx.caller = caller;
+	ctx.args[0] = a0; ctx.args[1] = a1;
+	ctx.args[2] = a2; ctx.args[3] = a3;
+	ctx.args[4] = a4; ctx.args[5] = a5;
+	ctx.args[6] = a6; ctx.args[7] = a7;
+	ctx.args[8] = a8; ctx.args[9] = a9;
+	ctx.args[10] = a10; ctx.args[11] = a11;
+	ctx.signature = at_guide_default_signature();
+	AtGuideSuppressReason reason;
+	bool suppress = at_guide_suppress_decide(&ctx, &reason);
+	guide_hits[idx]++;
+	AtGuideHit hit;
+	hit.seq = 0;
+	hit.ordinal = ctx.ordinal;
+	hit.caller = caller;
+	for (uint32_t i = 0; i < AT_GUIDE_ARG_COUNT; i++)
+		hit.args[i] = ctx.args[i];
+	hit.guide_ui_active = ctx.guide_ui_active;
+	hit.suppressed = suppress;
+	hit.suppress_reason = (uint32_t)reason;
+	at_guide_hit_ring_push(&guide_hit_ring, &hit);
+	if (suppress) {
+		guide_suppressed_hits++;
+		guide_open_pending = true;
+		return 0; /* stock WMC launch suppressed */
+	}
+	uint32_t target = guide_chain[idx];
+	if (!target)
+		return 0;
+	typedef uint32_t (*Fn)(uint32_t, uint32_t, uint32_t, uint32_t,
+			       uint32_t, uint32_t, uint32_t, uint32_t,
+			       uint32_t, uint32_t, uint32_t, uint32_t);
+	return ((Fn)(uintptr_t)target)(a0, a1, a2, a3, a4, a5, a6, a7,
+				       a8, a9, a10, a11);
+}
+static uint32_t guide_hook_714(uint32_t a0, uint32_t a1, uint32_t a2,
+			       uint32_t a3, uint32_t a4, uint32_t a5,
+			       uint32_t a6, uint32_t a7, uint32_t a8,
+			       uint32_t a9, uint32_t a10, uint32_t a11)
+{
+	return guide_hook_common(0,
+		(uint32_t)(uintptr_t)__builtin_return_address(0),
+		a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+}
+static uint32_t guide_hook_745(uint32_t a0, uint32_t a1, uint32_t a2,
+			       uint32_t a3, uint32_t a4, uint32_t a5,
+			       uint32_t a6, uint32_t a7, uint32_t a8,
+			       uint32_t a9, uint32_t a10, uint32_t a11)
+{
+	return guide_hook_common(1,
+		(uint32_t)(uintptr_t)__builtin_return_address(0),
+		a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+}
+static uint32_t guide_hook_421(uint32_t a0, uint32_t a1, uint32_t a2,
+			       uint32_t a3, uint32_t a4, uint32_t a5,
+			       uint32_t a6, uint32_t a7, uint32_t a8,
+			       uint32_t a9, uint32_t a10, uint32_t a11)
+{
+	return guide_hook_common(2,
+		(uint32_t)(uintptr_t)__builtin_return_address(0),
+		a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+}
+static uint32_t guide_hook_addr(uint32_t idx)
+{
+	switch (idx) {
+	case 0: return (uint32_t)(uintptr_t)&guide_hook_714;
+	case 1: return (uint32_t)(uintptr_t)&guide_hook_745;
+	default: return (uint32_t)(uintptr_t)&guide_hook_421;
+	}
+}
+
+/* Load guard copies from every dir and OR-merge (P1): a
+ * stale copy can never resurrect a blacklisted mode.
+ * Returns false when any existing copy is malformed
+ * (fail-closed: guide OFF, never a clean guard). Absent
+ * everywhere = fresh guard. */
+static bool guide_guard_load(void)
+{
+	at_guide_guard_init(&guide_guard);
+	bool have = false;
+	for (uint32_t i = 0; i < aw_dir_count(); i++) {
+		static char buf[256];
+		uint32_t len = 0;
+		if (!aw_read_file_dir(i, AT_GUIDE_GUARD_NAME, buf,
+				      sizeof buf - 1, &len))
+			continue;
+		AtGuideGuard g;
+		if (!at_guide_guard_parse(buf, len, &g)) {
+			aw_plugin_log("guide: guard copy dir=%u malformed len=%u, failing closed (guide off; edit/delete %s in every folder to reset)",
+				      (unsigned)i, (unsigned)len,
+				      AT_GUIDE_GUARD_NAME);
+			return false;
+		}
+		if (!have) {
+			guide_guard = g;
+			have = true;
+		} else {
+			at_guide_guard_merge(&guide_guard, &g);
+		}
+	}
+	return true;
+}
+
+static bool guide_guard_persist(void)
+{
+	static char buf[256];
+	uint32_t n = at_guide_guard_serialize(&guide_guard, buf,
+					      sizeof buf);
+	/* ONE home attempt (P1): aw_write_file_home retries
+	 * 10x500 ms in the shim, a 4.5 s pump stall when the
+	 * drive is dead. Callers retry on the backoff
+	 * schedule (at_guide_persist_retry_due) instead. */
+	if (!n || !aw_write_file_home_once(AT_GUIDE_GUARD_NAME, buf, n))
+		return false;
+	/* Overwrite every existing copy too, then verify by
+	 * re-reading + merging: delete/overwrite does not
+	 * always stick on this console (boot-guard lesson). */
+	aw_write_file_existing(AT_GUIDE_GUARD_NAME, buf, n);
+	AtGuideGuard want = guide_guard;
+	if (!guide_guard_load())
+		return false;
+	/* Merged blacklist may be a superset (another dir knew
+	 * more); that is safe and becomes the new truth. The
+	 * risky/exercised/strikes state must match exactly. */
+	return guide_guard.strikes == want.strikes &&
+	       guide_guard.risky_mode == want.risky_mode &&
+	       guide_guard.exercised_mask == want.exercised_mask &&
+	       (guide_guard.blacklist_mask & want.blacklist_mask) ==
+		       want.blacklist_mask;
+}
+
+/* Persist with owed/backoff bookkeeping (P1): one attempt
+ * now; on failure remember what is owed and let
+ * guide_poll retry on the exponential schedule, latching
+ * off after AT_GUIDE_PERSIST_MAX_FAILURES. kind: 1
+ * exercised, 2 stable-clear. Returns persisted. */
+static bool guide_persist_owed_try(uint32_t kind)
+{
+	guide_persist_last_try_ms = g_ms;
+	if (guide_guard_persist()) {
+		guide_persist_owed = 0;
+		guide_persist_failures = 0;
+		if (kind == 2)
+			guide_stable_cleared = true;
+		return true;
+	}
+	guide_persist_owed = kind;
+	guide_persist_failures++;
+	aw_plugin_log("guide: guard persist failed kind=%u failures=%u retry_backoff_ms=%u latched=%u",
+		      (unsigned)kind,
+		      (unsigned)guide_persist_failures,
+		      (unsigned)(guide_persist_failures >=
+				 AT_GUIDE_PERSIST_MAX_FAILURES ? 0 :
+				 AT_GUIDE_PERSIST_RETRY_BASE_MS <<
+				 (guide_persist_failures - 1u) >
+				 AT_GUIDE_PERSIST_RETRY_MAX_MS ?
+				 AT_GUIDE_PERSIST_RETRY_MAX_MS :
+				 AT_GUIDE_PERSIST_RETRY_BASE_MS <<
+				 (guide_persist_failures - 1u)),
+		      (unsigned)(guide_persist_failures >=
+				 AT_GUIDE_PERSIST_MAX_FAILURES));
+	return false;
+}
+
+/* Module image base/size from the loader entry the handle
+ * points to; sanity-checked, never trusted blindly. */
+static bool guide_module_image(HANDLE module, uint32_t *base,
+			       uint32_t *size)
+{
+	*base = 0;
+	*size = 0;
+	if (!module || !MmIsAddressValid((void *)(uintptr_t)module))
+		return false;
+	const LDR_DATA_TABLE_ENTRY *e =
+		(const LDR_DATA_TABLE_ENTRY *)(uintptr_t)module;
+	if (!MmIsAddressValid(&e->image_size))
+		return false;
+	uint32_t b = e->image_base, sz = e->image_size;
+	if (!b || (b & 0xFFFu) || !sz || sz > 0x1000000u)
+		return false;
+	*base = b;
+	*size = sz;
+	return true;
+}
+
+static const char *guide_ordinal_name(uint32_t ordinal)
+{
+	switch (ordinal) {
+	case AT_GUIDE_ORD_MSG_BOX: return "XamShowMessageBoxUI";
+	case AT_GUIDE_ORD_LAUNCH_TITLE: return "XamLoaderLaunchTitle";
+	case AT_GUIDE_ORD_NOTIFY: return "XNotifyQueueUI";
+	case AT_GUIDE_ORD_WMC_FALLBACK: return "unknown-wmc-fallback";
+	default: return "unknown";
+	}
+}
+
+/* Read-only probe: resolve ordinals, scan hud thunks/slots,
+ * pin the VdSwap prologue. One boot answers: ordinal resolve,
+ * IAT slot values, PeerSlop foreign thunks, overlay prologue.
+ * Fills guide_stock[] and *scan_out for the patch step. */
+static bool guide_probe(AtGuideScan *scan_out, uint32_t *hud_base_out,
+			uint32_t *hud_size_out)
+{
+	memset(scan_out, 0, sizeof *scan_out);
+	*hud_base_out = 0;
+	*hud_size_out = 0;
+	HANDLE xam = 0, hud = 0;
+	uint32_t xam_base = 0, xam_size = 0;
+	uint32_t st = XexGetModuleHandle("xam.xex", &xam);
+	bool xam_img = st == 0 &&
+		       guide_module_image(xam, &xam_base, &xam_size);
+	guide_xam_base = xam_base;
+	guide_xam_size = xam_size;
+	aw_plugin_log("guide: probe xam handle_status=%u base=0x%08X size=0x%X image_ok=%u",
+		      (unsigned)st, (unsigned)xam_base,
+		      (unsigned)xam_size, (unsigned)xam_img);
+	static const uint32_t ords[] = { AT_GUIDE_ORD_MSG_BOX,
+		AT_GUIDE_ORD_UNKNOWN_745, AT_GUIDE_ORD_WMC_FALLBACK,
+		AT_GUIDE_ORD_LAUNCH_TITLE, AT_GUIDE_ORD_NOTIFY };
+	for (uint32_t i = 0; i < 5; i++) {
+		void *addr = 0;
+		NTSTATUS pst = (st == 0 && xam) ?
+			XexGetProcedureAddress(xam, ords[i], &addr) : -1;
+		aw_plugin_log("guide: probe ordinal_resolve xam@%u %s status=0x%08X addr=0x%08X",
+			      (unsigned)ords[i],
+			      guide_ordinal_name(ords[i]),
+			      (unsigned)pst,
+			      (unsigned)(uint32_t)(uintptr_t)addr);
+		for (uint32_t w = 0; w < GUIDE_WATCH_N; w++)
+			if (guide_ordinals[w] == ords[i])
+				guide_stock[w] =
+					(uint32_t)(uintptr_t)addr;
+	}
+	st = XexGetModuleHandle("hud.xex", &hud);
+	bool hud_img = st == 0 && guide_module_image(
+		hud, hud_base_out, hud_size_out);
+	aw_plugin_log("guide: probe hud handle_status=%u base=0x%08X size=0x%X image_ok=%u (expected base 0x913E0000 on 17559)",
+		      (unsigned)st, (unsigned)*hud_base_out,
+		      (unsigned)*hud_size_out, (unsigned)hud_img);
+	/* VdSwap prologue words: pins the overlay hook target
+	 * for a later build; read-only, validity-checked. */
+	if (MmIsAddressValid((void *)(uintptr_t)AT_GUIDE_VDSWAP_ADDR)) {
+		const volatile uint32_t *v =
+			(const volatile uint32_t *)(uintptr_t)
+				AT_GUIDE_VDSWAP_ADDR;
+		aw_plugin_log("guide: probe vdswap addr=0x%08X words=%08X %08X %08X %08X overlay_draw_ok=0 backend=none reason=prologue-unpinned",
+			      (unsigned)AT_GUIDE_VDSWAP_ADDR,
+			      (unsigned)v[0], (unsigned)v[1],
+			      (unsigned)v[2], (unsigned)v[3]);
+	} else {
+		aw_plugin_log("guide: probe vdswap addr=0x%08X valid=0 overlay_draw_ok=0",
+			      (unsigned)AT_GUIDE_VDSWAP_ADDR);
+	}
+	if (!hud_img || !xam_img) {
+		/* Real hud AND xam sizes are mandatory before
+		 * any patch decision (P0-2). */
+		aw_plugin_log("guide: probe iat_scan skipped reason=%s patch=none",
+			      hud_img ? "no-xam-image" : "no-hud-image");
+		return false;
+	}
+	/* Scan only the contiguous valid prefix of the image. */
+	uint32_t valid = 0;
+	while (valid < *hud_size_out &&
+	       MmIsAddressValid((void *)(uintptr_t)
+					(*hud_base_out + valid)))
+		valid += 0x1000u;
+	if (valid > *hud_size_out)
+		valid = *hud_size_out;
+	if (valid < *hud_size_out)
+		aw_plugin_log("guide: probe hud image valid_prefix=0x%X of 0x%X (scan bounded)",
+			      (unsigned)valid,
+			      (unsigned)*hud_size_out);
+	at_guide_scan_image(
+		(const uint32_t *)(uintptr_t)*hud_base_out,
+		valid / 4u, guide_stock, *hud_base_out,
+		*hud_size_out, xam_base, xam_size, scan_out);
+	for (uint32_t w = 0; w < GUIDE_WATCH_N; w++) {
+		AtGuideRefuseReason rr;
+		/* No import-directory proof exists yet, so
+		 * FOREIGN can never pass (P0-2): proof=NULL. */
+		AtGuideChain chain = at_guide_chain_decide(
+			guide_stock[w], guide_stock[w], *hud_base_out,
+			*hud_size_out, xam_base, xam_size, NULL, &rr);
+		aw_plugin_log("guide: probe iat ordinal=%u stock=0x%08X thunk_sites=%u overflow=%u slot_words_unattributed=%u site0=0x%08X chain=%s import_proof=none",
+			      (unsigned)guide_ordinals[w],
+			      (unsigned)guide_stock[w],
+			      (unsigned)scan_out->site_count[w],
+			      (unsigned)scan_out->site_overflow[w],
+			      (unsigned)scan_out->slot_count[w],
+			      scan_out->site_count[w] ?
+				      (unsigned)(*hud_base_out +
+						 scan_out->sites[w][0]
+							 .offset) :
+				      0u,
+			      chain == AT_GUIDE_CHAIN_STOCK ? "stock" :
+			      chain == AT_GUIDE_CHAIN_FOREIGN ?
+				      "foreign" :
+				      at_guide_refuse_name(rr));
+	}
+	aw_plugin_log("guide: probe iat thunks_total=%u xam_thunks=%u kernel_thunks=%u hud_thunks=%u foreign_thunks=%u (kernel/hud excluded from foreign; foreign = unattributable, never chained without import-directory proof)",
+		      (unsigned)scan_out->thunk_total,
+		      (unsigned)scan_out->xam_thunk_total,
+		      (unsigned)scan_out->kernel_thunk_total,
+		      (unsigned)scan_out->hud_thunk_total,
+		      (unsigned)scan_out->foreign_total);
+	for (uint32_t i = 0; i < scan_out->foreign_count; i++)
+		aw_plugin_log("guide: probe iat foreign[%u] site=0x%08X target=0x%08X",
+			      (unsigned)i,
+			      (unsigned)(*hud_base_out +
+					 scan_out->foreign[i].offset),
+			      (unsigned)scan_out->foreign[i].target);
+	return true;
+}
+
+/* Single-word thunk retarget (P1): word0 (lis) becomes a
+ * PPC b to the hook when in +/-32 MiB range (hud
+ * ~0x913E0000, plugin base 0x91580000: ~1.7 MiB). One
+ * aligned word store is atomic against a concurrent hud
+ * thread -- it executes the stock lis/ori/mtctr/bctr or
+ * the b, never a torn hi/lo pair. The old spin-trap
+ * sequence still tore for a thread already past lis
+ * (old hi in r11 + new ori lo = wild jump), and spun
+ * entrants at b . . LR is untouched, as stock leaves it.
+ * Out of range: refuse the site (false); no two-word
+ * retarget is safe without quiescing hud, and stock
+ * behaviour beats a torn pair. word1-3 stay stock, so
+ * unpatch is the same single-word restore. */
+static bool guide_thunk_write(uint32_t site, uint32_t target)
+{
+	uint32_t word;
+	if (!at_guide_branch_word(site, target, &word))
+		return false;
+	volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)site;
+	w[0] = word; /* b hook */
+	ns_flush_icache((void *)(uintptr_t)site, 16);
+	return true;
+}
+
+static void guide_unpatch_all(const char *why)
+{
+	for (uint32_t i = 0; i < guide_patch_count; i++) {
+		GuidePatch *gp = &guide_patches[i];
+		if (!gp->live)
+			continue;
+		volatile uint32_t *w =
+			(volatile uint32_t *)(uintptr_t)gp->site;
+		/* Single-word restore of the stock lis (P1):
+		 * word1-3 were never touched, so a concurrent
+		 * hud thread sees b-hook or the full stock
+		 * thunk, never a torn pair or a spin trap. */
+		w[0] = gp->orig[0];
+		ns_flush_icache((void *)(uintptr_t)gp->site, 16);
+		gp->live = false;
+		aw_plugin_log("guide: unpatch ordinal=%u site=0x%08X why=%s",
+			      (unsigned)gp->ordinal,
+			      (unsigned)gp->site, why);
+	}
+	guide_patch_count = 0;
+	guide_patched = false;
+}
+
+/* Returns false only for a retryable guard-persist
+ * failure (caller re-probes after the retry delay);
+ * every other outcome is definitive for the boot. */
+static bool guide_install(const AtGuideScan *scan, uint32_t hud_base,
+			  uint32_t hud_size)
+{
+	if (ui_safe_mode || g_ns_safe_mode) {
+		/* Safe mode never installs guide hooks (P0-6). */
+		aw_plugin_log("guide: install refused reason=safe-mode");
+		return true;
+	}
+	if (!hud_base || !hud_size || !guide_xam_base ||
+	    !guide_xam_size) {
+		aw_plugin_log("guide: install refused reason=image-size-unknown hud=0x%08X/0x%X xam=0x%08X/0x%X",
+			      (unsigned)hud_base, (unsigned)hud_size,
+			      (unsigned)guide_xam_base,
+			      (unsigned)guide_xam_size);
+		return true;
+	}
+	if (!guide_hit_ring_ready) {
+		at_guide_hit_ring_init(&guide_hit_ring);
+		at_guide_action_queue_init(&guide_action_queue);
+		guide_hit_ring_ready = true;
+	}
+	if (!at_guide_guard_begin_risky(&guide_guard, guide_mode)) {
+		aw_plugin_log("guide: install refused reason=guard begin-risky refused (blacklist=0x%X strikes=%u)",
+			      (unsigned)guide_guard.blacklist_mask,
+			      (unsigned)guide_guard.strikes);
+		return true;
+	}
+	if (!guide_guard_persist()) {
+		/* Single attempt failed: retryable, caller
+		 * re-probes after a delay instead of the old
+		 * 4.5 s in-shim retry block (P1). Nothing is
+		 * patched yet, so retrying is safe. */
+		aw_plugin_log("guide: install deferred reason=guard risky marker persist failed, will retry (blacklist=0x%X strikes=%u)",
+			      (unsigned)guide_guard.blacklist_mask,
+			      (unsigned)guide_guard.strikes);
+		return false;
+	}
+	aw_plugin_log("guide: install begin mode=%s risky marker persisted exercised=0, patching stock thunks only, foreign chaining refused (no import-directory proof), risky_clear_requires=%s",
+		      at_guide_mode_name(guide_mode),
+		      guide_mode == AT_GUIDE_PANEL ?
+			      (at_guide_default_signature()->pinned ?
+				       "panel-open+close+stable" :
+				       "chained-hit+stable (panel suppress unpinned/inert)") :
+			      "first-intercept-hit+stable");
+	uint32_t installed = 0;
+	for (uint32_t idx = 0; idx < GUIDE_WATCH_N; idx++) {
+		if (!guide_stock[idx] ||
+		    !at_guide_scan_patchable(scan, idx)) {
+			aw_plugin_log("guide: install ordinal=%u skipped stock=0x%08X sites=%u overflow=%u foreign_thunks=%u reason=%s",
+				      (unsigned)guide_ordinals[idx],
+				      (unsigned)guide_stock[idx],
+				      (unsigned)scan->site_count[idx],
+				      (unsigned)scan->site_overflow[idx],
+				      (unsigned)scan->foreign_total,
+				      !guide_stock[idx] ?
+					      "stock-unresolved" :
+				      scan->site_overflow[idx] ?
+					      "site-overflow-refuse" :
+					      "no-stock-site-unattributable");
+			continue;
+		}
+		guide_chain[idx] = guide_stock[idx];
+		for (uint32_t s = 0; s < scan->site_count[idx]; s++) {
+			uint32_t site = hud_base +
+					scan->sites[idx][s].offset;
+			volatile uint32_t *w =
+				(volatile uint32_t *)(uintptr_t)site;
+			/* Re-verify the thunk still targets stock
+			 * before touching it (PeerSlop may have
+			 * re-patched since the scan). */
+			uint32_t target = ((w[0] & 0xFFFFu) << 16) |
+					  (w[1] & 0xFFFFu);
+			AtGuideRefuseReason rr;
+			/* proof=NULL: foreign targets refuse. */
+			AtGuideChain chain = at_guide_chain_decide(
+				target, guide_stock[idx], hud_base,
+				hud_size, guide_xam_base,
+				guide_xam_size, NULL, &rr);
+			if (chain != AT_GUIDE_CHAIN_STOCK ||
+			    w[2] != 0x7D6903A6u ||
+			    w[3] != 0x4E800420u) {
+				aw_plugin_log("guide: install ordinal=%u site=0x%08X refused target=0x%08X chain=%s reason=%s",
+					      (unsigned)guide_ordinals[idx],
+					      (unsigned)site,
+					      (unsigned)target,
+					      chain == AT_GUIDE_CHAIN_FOREIGN ?
+						      "foreign-chain-unattributable" :
+						      "refuse",
+					      at_guide_refuse_name(rr));
+				continue;
+			}
+			GuidePatch *gp =
+				&guide_patches[guide_patch_count];
+			gp->site = site;
+			gp->ordinal = guide_ordinals[idx];
+			gp->orig[0] = w[0];
+			gp->orig[1] = w[1];
+			if (!guide_thunk_write(site,
+					       guide_hook_addr(idx))) {
+				aw_plugin_log("guide: install ordinal=%u site=0x%08X refused reason=hook-out-of-branch-range hook=0x%08X (no torn two-word patch)",
+					      (unsigned)guide_ordinals[idx],
+					      (unsigned)site,
+					      (unsigned)guide_hook_addr(idx));
+				continue;
+			}
+			gp->live = true;
+			guide_patch_count++;
+			installed++;
+			guide_ever_installed = true;
+			aw_plugin_log("guide: install ordinal=%u site=0x%08X hook=0x%08X chain_original=0x%08X chain=stock suppress_gate=%s",
+				      (unsigned)guide_ordinals[idx],
+				      (unsigned)site,
+				      (unsigned)guide_hook_addr(idx),
+				      (unsigned)guide_chain[idx],
+				      guide_mode == AT_GUIDE_PANEL &&
+					      guide_ordinals[idx] ==
+						      AT_GUIDE_ORD_WMC_FALLBACK ?
+					      (at_guide_default_signature()
+						       ->pinned ?
+						       "pinned-signature" :
+						       "unpinned-log+chain") :
+					      "log+chain");
+		}
+	}
+	guide_patched = installed > 0;
+	guide_patched_ms = g_ms;
+	guide_exercised_this_boot = false;
+	guide_exercised_ms = 0;
+	guide_stable_cleared = false;
+	aw_plugin_log("guide: install done mode=%s patched_sites=%u panel_open_path=%s overlay_draw_ok=%u input_ready=%u",
+		      at_guide_mode_name(guide_mode),
+		      (unsigned)installed,
+		      guide_mode == AT_GUIDE_PANEL ?
+			      (!guide_chain[2] ? "none-no-421-site" :
+			       !at_guide_default_signature()->pinned ?
+				       "none-signature-unpinned-log+chain" :
+			       !guide_overlay_ready || !guide_input_ready ?
+				       "none-overlay-or-input-not-ready-log+chain" :
+				       "xam@421-pinned-signature-suppress") :
+			      "n/a-row-log-only",
+		      (unsigned)guide_overlay_ready,
+		      (unsigned)guide_input_ready);
+	breadcrumb_ex(installed ? "guide row intercept installed" :
+				  "guide install refused - see log",
+		      true);
+	if (!installed) {
+		/* Nothing patched: not a risky phase after all. */
+		at_guide_guard_stable_clear(&guide_guard);
+		guide_persist_owed_try(2);
+	}
+	return true;
+}
+
+/* Persist exercised state promptly (plugin thread only):
+ * a freeze after this point is discriminated in the guard
+ * file + next boot log (P0-1). */
+static void guide_mark_exercised(const char *kind)
+{
+	if (!guide_patched || guide_exercised_this_boot)
+		return;
+	if (!at_guide_guard_mark_exercised(&guide_guard, guide_mode))
+		return;
+	guide_exercised_this_boot = true;
+	guide_exercised_ms = g_ms;
+	bool persisted = guide_persist_owed_try(1);
+	aw_plugin_log("guide: exercised kind=%s mode=%s exercised_mask=0x%X persisted=%u risky_clear_after_stable=%us",
+		      kind, at_guide_mode_name(guide_mode),
+		      (unsigned)guide_guard.exercised_mask,
+		      (unsigned)persisted,
+		      (unsigned)(AT_GUIDE_EXERCISED_STABLE_MS / 1000));
+}
+
+static void guide_disable_now(const char *why)
+{
+	if (guide_panel_ready)
+		at_guide_panel_close(&guide_panel,
+				     AT_GUIDE_CLOSE_DISABLED);
+	guide_unpatch_all(why);
+	at_guide_guard_stable_clear(&guide_guard);
+	/* Bounded immediate retries, no sleep (P1): poll
+	 * latches off after this, so no backoff retry runs;
+	 * a persist that still fails leaves the risky marker
+	 * for a conservative next-boot strike. */
+	{
+		bool persisted = false;
+		for (uint32_t i = 0; i < 3 && !persisted; i++)
+			persisted = guide_guard_persist();
+		aw_plugin_log("guide: disable guard persist=%u", (unsigned)persisted);
+	}
+	guide_mode = AT_GUIDE_OFF;
+	guide_requested_mode = AT_GUIDE_OFF;
+	guide_latched_off = true;
+	guide_decided = true;
+	aw_plugin_log("guide: instant disable (%s), thunks restored, off until reboot",
+		      why);
+	breadcrumb_ex("guide disabled by flag", true);
+}
+
+/* Snapshot for the panel: status snapshot is the source of
+ * truth. v8.2 hysteresis on the real publish clock: fresh
+ * <=3 s, suspect (last-good + delayed note, commands gated)
+ * to 8 s, stale beyond, so a reverted latch never renders
+ * stale ONLINE forwarding and a busy publish never flickers
+ * the panel. No poll counting here: the plugin knows its
+ * own publish attempts, age alone is exact. */
+static const AtStatusSnapshot *guide_snap(AtUiFreshnessView *view_out,
+					uint32_t *age_out)
+{
+	uint32_t age = ui_have_prev ?
+		ns_tick_ms() - ui_last_publish_real_ms : 0;
+	*age_out = age;
+	*view_out = !ui_have_prev ? AT_UI_VIEW_STALE :
+		age > AT_UI_STALE_MS ? AT_UI_VIEW_STALE :
+		age > AT_UI_SUSPECT_MS ? AT_UI_VIEW_SUSPECT :
+		AT_UI_VIEW_FRESH;
+	return ui_have_prev ? &ui_prev_snap : NULL;
+}
+
+/* Panel actions queue to the plugin thread and drain via
+ * the ui command path (P0-5): nothing executes a command
+ * from hook/input context directly. */
+static void guide_panel_action_queue(AtGuidePanelAction action)
+{
+	if (action == AT_GUIDE_ACT_NONE)
+		return;
+	if (!at_guide_action_queue_push(&guide_action_queue, action))
+		aw_plugin_log("guide: panel action queue full, dropped action=%u dropped_total=%u",
+			      (unsigned)action,
+			      (unsigned)guide_action_queue.dropped);
+}
+
+static void guide_panel_action_apply(AtGuidePanelAction action)
+{
+	AtStatusCommand cmd = at_guide_action_command(action);
+	if (cmd != AT_STATUS_CMD_NONE) {
+		AtStatusCommandRequest req;
+		req.seq = ui_last_cmd_seq + 1;
+		if (!req.seq)
+			req.seq = 1;
+		req.boot_id = ui_boot_id;
+		req.cmd = cmd;
+		guide_last_cmd_seq = req.seq;
+		ui_apply_command(&req);
+		aw_plugin_log("guide: panel action %s seq=%u applied via ui command path",
+			      at_status_cmd_name(cmd),
+			      (unsigned)req.seq);
+	} else if (action == AT_GUIDE_ACT_LAUNCH_MANAGER) {
+		/* Manager launch from plugin context is a console
+		 * unknown (path form + title-exit semantics);
+		 * details page shows instead until proven. */
+		aw_plugin_log("guide: panel details requested, manager_launch=unproven-from-plugin showing details page");
+	} else if (action == AT_GUIDE_ACT_CLOSE) {
+		aw_plugin_log("guide: panel closed reason=%u opens=%u closes=%u",
+			      (unsigned)guide_panel.last_close,
+			      (unsigned)guide_panel.opens,
+			      (unsigned)guide_panel.closes);
+		/* Panel open+close exercises the panel path. */
+		if (guide_mode == AT_GUIDE_PANEL &&
+		    guide_panel.opens > 0)
+			guide_mark_exercised("panel-open+close");
+	}
+}
+
+static void guide_action_queue_drain(void)
+{
+	AtGuidePanelAction action;
+	while (at_guide_action_queue_pop(&guide_action_queue, &action))
+		guide_panel_action_apply(action);
+}
+
+static void guide_panel_draw_log(const char *why)
+{
+	AtUiFreshnessView view;
+	uint32_t age_ms;
+	const AtStatusSnapshot *snap = guide_snap(&view, &age_ms);
+	static AtGuideDrawCmd cmds[AT_GUIDE_DRAW_MAX];
+	char notice[96];
+	notice[0] = '\0';
+	if (snap)
+		at_ui_format_cmd_notice(snap, guide_last_cmd_seq,
+					notice, sizeof notice);
+	uint32_t n = at_guide_build_draw_ex(&guide_panel, snap, view,
+					age_ms,
+					 notice, cmds,
+					 AT_GUIDE_DRAW_MAX);
+	aw_plugin_log("guide: panel %s page=%u selected=%u draw_cmds=%u state=%s forwarding=%s view=%u overlay_draw_ok=0 backend=none reason=vdswap-prologue-unpinned",
+		      why, (unsigned)guide_panel.page,
+		      (unsigned)guide_panel.selected, (unsigned)n,
+		      snap ? at_status_state_name(snap->state) :
+			     "no-snapshot",
+		      snap ? (snap->forwarding_active ? "active" :
+			      snap->forwarding_enabled ?
+				      "not-active" : "off") :
+			     "unknown",
+		      (unsigned)view);
+}
+
+static void guide_poll(void)
+{
+	if (guide_latched_off)
+		return; /* zero guide file I/O after off latch */
+	uint32_t throttle = (guide_panel_ready &&
+			     guide_panel.page != AT_GUIDE_PANEL_CLOSED) ?
+				    50u : 250u;
+	if (guide_last_poll_ms && g_ms - guide_last_poll_ms < throttle)
+		return;
+	uint32_t dt = guide_last_poll_ms ?
+			      g_ms - guide_last_poll_ms : 0;
+	guide_last_poll_ms = g_ms ? g_ms : 1;
+	if (!guide_panel_ready) {
+		at_guide_panel_init(&guide_panel);
+		at_guide_hit_ring_init(&guide_hit_ring);
+		at_guide_action_queue_init(&guide_action_queue);
+		guide_hit_ring_ready = true;
+		guide_panel_ready = true;
+	}
+	/* Guide-open signal for the suppress gate + panel
+	 * Guide-close tick. Refreshed on the plugin thread;
+	 * hooks only read the volatile. */
+	guide_ui_active = XamIsUIActive() != 0;
+	/* Title stability (never patch during a transition) and
+	 * panel title-switch guard. */
+	HANDLE title = 0;
+	if (XexExecutableModuleHandle &&
+	    MmIsAddressValid((void *)XexExecutableModuleHandle))
+		title = *XexExecutableModuleHandle;
+	bool title_changed = false;
+	if (title && title != guide_title_seen) {
+		title_changed = guide_title_seen != 0;
+		guide_title_seen = title;
+		guide_title_stable_ms = 0;
+	} else if (title) {
+		guide_title_stable_ms += dt;
+	}
+
+	if (!guide_decided) {
+		/* Parse once, latch at boot (P1): one flag read.
+		 * Home dir is already proven writable/readable
+		 * (alive marker + log), so no mount-lag window;
+		 * mid-boot creation never arms hooks. */
+		guide_decided = true;
+		guide_flag_latched = true;
+		guide_last_flag_ms = g_ms;
+		static char flag[64];
+		guide_flag_present =
+			aw_file_exists_home(AT_GUIDE_FLAG_NAME);
+		uint32_t n = guide_flag_present ?
+			aw_read_file_home(AT_GUIDE_FLAG_NAME, flag,
+					  sizeof flag - 1) : 0;
+		if (!guide_flag_present) {
+			guide_latched_off = true; /* silent absent */
+			return;
+		}
+		flag[n] = '\0';
+		bool valid = false;
+		AtGuideMode requested =
+			at_guide_parse_mode(flag, n, &valid);
+		if (!valid || requested == AT_GUIDE_OFF) {
+			aw_plugin_log("guide: %s present content invalid/off, guide off this boot (latched, zero guide I/O)",
+				      AT_GUIDE_FLAG_NAME);
+			guide_latched_off = true;
+			return;
+		}
+		if (ui_safe_mode || g_ns_safe_mode) {
+			aw_plugin_log("guide: %s mode=%s refused reason=safe-mode, guide off this boot",
+				      AT_GUIDE_FLAG_NAME,
+				      at_guide_mode_name(requested));
+			guide_latched_off = true;
+			breadcrumb_ex("guide safe-mode off - see log",
+				      true);
+			return;
+		}
+		/* Boot guard: multi-dir OR-merge, fail-closed. */
+		if (!guide_guard_load()) {
+			guide_latched_off = true;
+			breadcrumb_ex("guide guard malformed - see log",
+				      true);
+			return;
+		}
+		AtGuideBootDecision d =
+			at_guide_boot_decide(&guide_guard, requested);
+		if (d.strike_added && !guide_guard_persist())
+			aw_plugin_log("guide: strike persist failed (single attempt); in-memory downgrade still applies this boot");
+		guide_requested_mode = requested;
+		guide_mode = d.effective;
+		guide_enabled_ms = g_ms;
+		aw_plugin_log("guide: %s mode requested=%s effective=%s strikes=%u blacklist=0x%X strike_added=%u strike_exercised=%u safe_mode=%u suppress_signature=%s ui_status=%s",
+			      AT_GUIDE_FLAG_NAME,
+			      at_guide_mode_name(requested),
+			      at_guide_mode_name(guide_mode),
+			      (unsigned)guide_guard.strikes,
+			      (unsigned)guide_guard.blacklist_mask,
+			      (unsigned)d.strike_added,
+			      (unsigned)d.strike_exercised,
+			      (unsigned)d.safe_mode,
+			      at_guide_default_signature()->pinned ?
+				      "pinned" : "unpinned",
+			      ui_have_prev ? "publishing" :
+					     "not-yet-check-anytether_ui.txt");
+		if (guide_mode == AT_GUIDE_OFF) {
+			guide_latched_off = true;
+			breadcrumb_ex("guide blacklisted/safe - see log",
+				      true);
+		}
+		return;
+	}
+
+	/* Enabled: 1 Hz flag re-read for instant disable ONLY.
+	 * Any change disables; nothing here can arm/escalate. */
+	if (g_ms - guide_last_flag_ms >= 1000) {
+		guide_last_flag_ms = g_ms;
+		static char flag[64];
+		uint32_t n = aw_read_file_home(AT_GUIDE_FLAG_NAME,
+					       flag, sizeof flag - 1);
+		bool valid = false;
+		AtGuideMode now = n ? at_guide_parse_mode(flag, n,
+							  &valid) :
+				      AT_GUIDE_OFF;
+		/* Compare vs REQUESTED, not effective (P1):
+		 * a downgraded boot's unchanged flag is not a
+		 * mode change. */
+		if (!n || !at_guide_flag_unchanged(
+			    guide_requested_mode, now, valid)) {
+			guide_disable_now(!n ? "flag deleted" :
+					  !valid ? "flag invalid" :
+						   "mode changed, reboot to apply");
+			return;
+		}
+	}
+
+	/* Probe/install sequencing. A no-image probe (hud/xam
+	 * not loaded yet) retries bounded; a completed scan is
+	 * definitive, including zero/refused sites. Row/panel
+	 * re-check the title-stable gate on every attempt, so
+	 * a retry can never patch during a transition. */
+	if (!guide_probe_done && g_ms >= guide_next_probe_ms &&
+	    at_guide_install_due(guide_mode, g_ms, guide_title_stable_ms,
+				 guide_title_seen != 0)) {
+		static AtGuideScan scan;
+		uint32_t hud_base, hud_size;
+		guide_probe_attempts++;
+		aw_plugin_log("guide: probe attempt=%u/%u mode=%s title_stable_ms=%u",
+			      (unsigned)guide_probe_attempts,
+			      (unsigned)AT_GUIDE_PROBE_MAX_ATTEMPTS,
+			      at_guide_mode_name(guide_mode),
+			      (unsigned)guide_title_stable_ms);
+		bool ok = guide_probe(&scan, &hud_base, &hud_size);
+		if (!ok && at_guide_probe_should_retry(
+				   guide_probe_attempts)) {
+			guide_next_probe_ms =
+				g_ms + AT_GUIDE_PROBE_RETRY_MS;
+			aw_plugin_log("guide: probe no-image attempt=%u retry_in_ms=%u patch=none",
+				      (unsigned)guide_probe_attempts,
+				      (unsigned)AT_GUIDE_PROBE_RETRY_MS);
+		} else if (ok && guide_mode != AT_GUIDE_PROBE &&
+			   guide_ui_active &&
+			   guide_install_deferrals < 12) {
+			/* Guide open (P1): defer patching until it
+			 * closes, bounded 12x5 s, then give up for
+			 * the boot below rather than patch under an
+			 * active Guide UI. Single-word patch is
+			 * atomic, but hud is mid-UI here; no rush.
+			 * Deferral does not consume probe attempts. */
+			guide_install_deferrals++;
+			guide_probe_attempts--;
+			guide_next_probe_ms = g_ms + 5000u;
+			aw_plugin_log("guide: install deferred reason=guide-open deferral=%u/12 retry_in_ms=5000 patch=none",
+				      (unsigned)guide_install_deferrals);
+		} else {
+			guide_probe_done = true;
+			if (guide_mode == AT_GUIDE_PROBE) {
+				aw_plugin_log("guide: probe done mode=probe ok=%u attempts=%u patch=none (row/panel need flag content 2/3 + reboot)",
+					      (unsigned)ok,
+					      (unsigned)guide_probe_attempts);
+				breadcrumb_ex("guide probe done - see log", true);
+			} else if (ok && guide_ui_active) {
+				aw_plugin_log("guide: install skipped reason=guide-open-deferrals-exhausted patch=none (giving up this boot)");
+			} else if (ok) {
+				if (!guide_install(&scan, hud_base,
+						   hud_size) &&
+				    at_guide_probe_should_retry(
+					    guide_probe_attempts)) {
+					/* Guard persist failed once:
+					 * re-probe + retry after delay,
+					 * bounded by probe attempts. */
+					guide_probe_done = false;
+					guide_next_probe_ms =
+						g_ms + AT_GUIDE_PROBE_RETRY_MS;
+				}
+			} else {
+				aw_plugin_log("guide: install skipped reason=probe-no-image attempts=%u patch=none (giving up this boot)",
+					      (unsigned)guide_probe_attempts);
+			}
+		}
+	}
+	/* Guard persist owed retry (P1): backoff/latch, one
+	 * attempt per due poll, never the 4.5 s shim retry. */
+	if (guide_persist_owed &&
+	    at_guide_persist_retry_due(guide_persist_failures,
+				       guide_persist_last_try_ms,
+				       g_ms)) {
+		uint32_t kind = guide_persist_owed;
+		if (guide_persist_owed_try(kind))
+			aw_plugin_log("guide: guard persist retry succeeded kind=%u",
+				      (unsigned)kind);
+	}
+	/* Risky clear (P0-1): exercised + stable only. Time
+	 * alone leaves the marker for the next boot strike. */
+	if (guide_patched && !guide_stable_cleared &&
+	    at_guide_guard_clear_due(&guide_guard, guide_mode,
+				     g_ms - guide_patched_ms,
+				     guide_exercised_this_boot ?
+					     g_ms - guide_exercised_ms : 0)) {
+		at_guide_guard_stable_clear(&guide_guard);
+		guide_stable_cleared = guide_persist_owed_try(2);
+		aw_plugin_log("guide: exercised+stable, risky marker cleared strikes reset blacklist=0x%X persisted=%u patched_ms=%u exercised_age_ms=%u",
+			      (unsigned)guide_guard.blacklist_mask,
+			      (unsigned)guide_stable_cleared,
+			      (unsigned)(g_ms - guide_patched_ms),
+			      (unsigned)(g_ms - guide_exercised_ms));
+	}
+
+	/* Intercept hits from the hook ring: log discriminators
+	 * (caller/args/ui_active/suppress reason) so row mode
+	 * can pin the panel signature. First hit exercises. */
+	{
+		AtGuideHit hit;
+		uint32_t drained = 0;
+		/* Cap hits per poll (P1): a hud burst refilling
+		 * the ring must not stall the pump logging;
+		 * leftovers drain next poll (250/50 ms). */
+		while (drained < AT_GUIDE_HIT_DRAIN_MAX &&
+		       at_guide_hit_ring_pop(&guide_hit_ring, &hit)) {
+			drained++;
+			uint32_t idx = hit.ordinal ==
+					       AT_GUIDE_ORD_MSG_BOX ? 0 :
+				       hit.ordinal ==
+					       AT_GUIDE_ORD_UNKNOWN_745 ? 1 : 2;
+			if (guide_hits_logged[idx] < 8 ||
+			    guide_hits[idx] % 64 == 0) {
+				guide_hits_logged[idx]++;
+				aw_plugin_log("guide: intercept hit ordinal=%u count=%u caller=0x%08X args=%08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X guide_ui_active=%u suppress=%u suppress_reason=%s chain=0x%08X ring_dropped=%u",
+					      (unsigned)hit.ordinal,
+					      (unsigned)guide_hits[idx],
+					      (unsigned)hit.caller,
+					      (unsigned)hit.args[0],
+					      (unsigned)hit.args[1],
+					      (unsigned)hit.args[2],
+					      (unsigned)hit.args[3],
+					      (unsigned)hit.args[4],
+					      (unsigned)hit.args[5],
+					      (unsigned)hit.args[6],
+					      (unsigned)hit.args[7],
+					      (unsigned)hit.args[8],
+					      (unsigned)hit.args[9],
+					      (unsigned)hit.args[10],
+					      (unsigned)hit.args[11],
+					      (unsigned)hit.guide_ui_active,
+					      (unsigned)hit.suppressed,
+					      at_guide_suppress_reason_name(
+						      (AtGuideSuppressReason)
+						      hit.suppress_reason),
+					      (unsigned)guide_chain[idx],
+					      (unsigned)guide_hit_ring.dropped);
+			}
+			if (guide_mode == AT_GUIDE_ROW)
+				guide_mark_exercised("first-intercept-hit");
+			else if (guide_mode == AT_GUIDE_PANEL &&
+				 (!at_guide_default_signature()->pinned ||
+				  !guide_overlay_ready ||
+				  !guide_input_ready))
+				/* Suppress inert (unpinned signature
+				 * or overlay/input not ready): chained
+				 * hit is the only exercised path;
+				 * panel code never ran. */
+				guide_mark_exercised(
+					"chained-hit-panel-inert");
+		}
+		if (drained == AT_GUIDE_HIT_DRAIN_MAX) {
+			static uint32_t cap_log_ms;
+			if (g_ms - cap_log_ms >= 10000u) {
+				cap_log_ms = g_ms;
+				aw_plugin_log("guide: hit drain capped at %u/poll ring_pending~%u dropped=%u",
+					      (unsigned)AT_GUIDE_HIT_DRAIN_MAX,
+					      (unsigned)(guide_hit_ring.head -
+							 guide_hit_ring.tail),
+					      (unsigned)guide_hit_ring.dropped);
+			}
+		}
+	}
+	if (guide_open_pending) {
+		guide_open_pending = false;
+		AtGuideSuppressReason open_reason;
+		/* Open gate (P1): signature alone never opens.
+		 * Overlay must draw and input must swallow, or
+		 * the panel is invisible/double-act. The hook
+		 * suppress gate already required both, so a
+		 * refusal here means readiness dropped (or a
+		 * stale pending flag); log and stay closed. */
+		if (at_guide_panel_open_gate(
+			    guide_mode,
+			    at_guide_default_signature()->pinned,
+			    guide_ui_active, guide_overlay_ready,
+			    guide_input_ready, &open_reason)) {
+			/* saw_guide_active=true: suppress required
+			 * Guide open; if it closed before this
+			 * poll's tick, tick closes the panel. */
+			at_guide_panel_open_at_ex(&guide_panel, g_ms,
+						 true);
+			/* Seed edges from every pad's current
+			 * state; owner = first connected pad. */
+			guide_pad_index = 0;
+			for (uint32_t pad = 0; pad < 4; pad++) {
+				INPUT_STATE input;
+				memset(&input, 0, sizeof input);
+				if (XamInputGetState(pad, 0, &input) == 0) {
+					guide_pad_index = pad;
+					at_guide_input_seed(
+						&guide_input_edges, pad,
+						input.gamepad.buttons);
+					break;
+				}
+			}
+			guide_panel_draw_log("open source=xam@421-pinned");
+			breadcrumb_ex("guide panel open", true);
+		} else {
+			aw_plugin_log("guide: open pending ignored mode=%s signature=%s reason=%s overlay_ready=%u input_ready=%u",
+				      at_guide_mode_name(guide_mode),
+				      at_guide_default_signature()->pinned ?
+					      "pinned" : "unpinned",
+				      at_guide_suppress_reason_name(open_reason),
+				      (unsigned)guide_overlay_ready,
+				      (unsigned)guide_input_ready);
+		}
+	}
+
+	/* Panel safety + input, only while open. */
+	if (guide_panel.page != AT_GUIDE_PANEL_CLOSED) {
+		AtGuidePanelAction act = at_guide_panel_tick(
+			&guide_panel, g_ms, device_present,
+			title_changed, guide_ui_active);
+		if (act == AT_GUIDE_ACT_CLOSE) {
+			guide_panel_action_queue(act);
+			guide_action_queue_drain();
+			return;
+		}
+		INPUT_STATE input;
+		memset(&input, 0, sizeof input);
+		uint32_t pad = guide_pad_index;
+		if (XamInputGetState(pad, 0, &input) != 0) {
+			/* Owner pad gone: find another, reseed
+			 * (held buttons cannot leak). */
+			bool found = false;
+			for (uint32_t p2 = 0; p2 < 4; p2++) {
+				memset(&input, 0, sizeof input);
+				if (XamInputGetState(p2, 0, &input) == 0) {
+					pad = p2;
+					guide_pad_index = p2;
+					at_guide_input_seed(
+						&guide_input_edges, p2,
+						input.gamepad.buttons);
+					found = true;
+					aw_plugin_log("guide: panel pad switch to %u (edges reseeded)",
+						      (unsigned)p2);
+					break;
+				}
+			}
+			if (!found)
+				input.gamepad.buttons = 0;
+		}
+		uint16_t pressed = at_guide_input_edges(
+			&guide_input_edges, pad, input.gamepad.buttons);
+		/* Guide button closes the panel (never swallowed). */
+		if (pressed & AT_GUIDE_PAD_GUIDE) {
+			act = at_guide_panel_close(&guide_panel,
+						   AT_GUIDE_CLOSE_GUIDE);
+			guide_panel_action_queue(act);
+			guide_action_queue_drain();
+			return;
+		}
+		uint16_t swallow = at_guide_input_swallow_mask(
+			true, pressed);
+		AtGuideButton btn = AT_GUIDE_BTN_NONE;
+		if (swallow & AT_GUIDE_PAD_A)
+			btn = AT_GUIDE_BTN_A;
+		else if (swallow & AT_GUIDE_PAD_B)
+			btn = AT_GUIDE_BTN_B;
+		else if (swallow & AT_GUIDE_PAD_Y)
+			btn = AT_GUIDE_BTN_Y;
+		else if (swallow & AT_GUIDE_PAD_X)
+			btn = AT_GUIDE_BTN_X;
+		else if (swallow & AT_GUIDE_PAD_DPAD_UP)
+			btn = AT_GUIDE_BTN_UP;
+		else if (swallow & AT_GUIDE_PAD_DPAD_DOWN)
+			btn = AT_GUIDE_BTN_DOWN;
+		if (btn != AT_GUIDE_BTN_NONE) {
+			AtUiFreshnessView view;
+			uint32_t age_ms;
+			const AtStatusSnapshot *snap =
+				guide_snap(&view, &age_ms);
+			act = at_guide_panel_button_at_ex(
+				&guide_panel, btn, snap, view, g_ms);
+			aw_plugin_log("guide: panel pad=%u button=%u action=%u page=%u selected=%u swallow_mask=0x%04X input_hook=none-mask-only",
+				      (unsigned)pad, (unsigned)btn,
+				      (unsigned)act,
+				      (unsigned)guide_panel.page,
+				      (unsigned)guide_panel.selected,
+				      (unsigned)swallow);
+			guide_panel_action_queue(act);
+			if (guide_panel.page !=
+			    AT_GUIDE_PANEL_CLOSED)
+				guide_panel_draw_log("redraw");
+		}
+	}
+	guide_action_queue_drain();
+}
+
 static void netstack_log_status(const char *why)
 {
 	ns_last_status_log_ms = g_ms;
@@ -3197,16 +5103,34 @@ static void netstack_log_status(const char *why)
 		(unsigned)ns_verified_inbound, (unsigned)ns_inbound_seen,
 		(unsigned)ns_reverted, (unsigned)ns_force_revert,
 		(unsigned)ns_translate_dropped, (unsigned)ns_rx_oversize);
-	aw_plugin_log("netstack: tx queued %u sent %u dropped %u completed %u no-complete %u flushed %u failed %u; rx delivered %u filtered %u no-user %u",
-		(unsigned)ns_tx_queued, (unsigned)ns_tx_sent, (unsigned)ns_tx_dropped,
-		(unsigned)ns_tx_completed, (unsigned)ns_tx_no_complete,
-		(unsigned)ns_tx_flushed,
-		(unsigned)ns_tx_failed, (unsigned)ns_rx_delivered,
+	/* v8.2 TX accounting: invariant queued ==
+	 * drained + depth + flushed (residual 0 quiescent;
+	 * a racing hook enqueue can leave a transient
+	 * residual). Eth-in LOCAL_ONLY drains are expected
+	 * (LAN ARP/multicast), sent=0 there is correct. */
+	aw_plugin_log("netstack: tx queued %u drained %u depth %u highwater %u flushed %u residual %d sent %u failed %u dropped %u",
+		(unsigned)ns_tx_acct.queued,
+		(unsigned)ns_tx_acct.drained,
+		(unsigned)ns_tx_acct.depth,
+		(unsigned)ns_tx_acct.depth_highwater,
+		(unsigned)ns_tx_acct.flushed,
+		(int)at_tx_acct_residual(&ns_tx_acct),
+		(unsigned)ns_tx_sent, (unsigned)ns_tx_failed,
+		(unsigned)ns_tx_dropped);
+	aw_plugin_log("netstack: tx actions local_only %u nat_drop %u reply_title %u arp_lan_local %u skip_lan_hook %u orig_called %u orig_ret0 %u orig_retNZ %u; rx delivered %u filtered %u no-user %u",
+		(unsigned)ns_tx_acct.local_only,
+		(unsigned)ns_tx_acct.nat_drop,
+		(unsigned)ns_tx_acct.reply_title,
+		(unsigned)ns_nat.tx_arp_lan_local,
+		(unsigned)ns_tx_acct.skip_lan_hook,
+		(unsigned)ns_tx_acct.orig_called,
+		(unsigned)ns_tx_acct.orig_ret0,
+		(unsigned)ns_tx_acct.orig_ret_nz,
+		(unsigned)ns_rx_delivered,
 		(unsigned)ns_rx_filtered, (unsigned)ns_rx_no_user);
-	aw_plugin_log("netstack: v3 diag attach_seen %u capture_seen %u walk_found %u walk_nearmiss %u tx_fwd_no_complete %u",
+	aw_plugin_log("netstack: v3 diag attach_seen %u capture_seen %u walk_found %u walk_nearmiss %u",
 		(unsigned)ns_attach_seen, (unsigned)ns_capture_seen,
-		(unsigned)ns_walk_found, (unsigned)ns_walk_nearmiss,
-		(unsigned)ns_tx_fwd_no_complete);
+		(unsigned)ns_walk_found, (unsigned)ns_walk_nearmiss);
 	{
 		char tip[16], tgw[16], tdns[16];
 		ip_str(ns_nat.cfg.title_ip, tip);
@@ -3238,7 +5162,7 @@ static void netstack_log_status(const char *why)
 			(unsigned)ns_nat.tx_bcast_mcast,
 			(unsigned)ns_nat.rx_arp, (unsigned)ns_nat.rx_dhcp);
 	}
-	aw_plugin_log("netstack: v7 getlink_a0 hist 1:%u 2:%u 3:%u 8:%u 11:%u xmit_orig ok %u err %u probe_valid %u eth_up %u", (unsigned)ns_getlink_a0_hist[1],(unsigned)ns_getlink_a0_hist[2],(unsigned)ns_getlink_a0_hist[3],(unsigned)ns_getlink_a0_hist[8],(unsigned)ns_getlink_a0_hist[11],(unsigned)ns_xmit_orig_ok,(unsigned)ns_xmit_orig_err,(unsigned)ns_probe_valid,(unsigned)ns_eth_up);
+	aw_plugin_log("netstack: v7 getlink_a0 hist 1:%u 2:%u 3:%u 8:%u 11:%u orig_called %u orig_ret0 %u orig_retNZ %u probe_valid %u eth_up %u", (unsigned)ns_getlink_a0_hist[1],(unsigned)ns_getlink_a0_hist[2],(unsigned)ns_getlink_a0_hist[3],(unsigned)ns_getlink_a0_hist[8],(unsigned)ns_getlink_a0_hist[11],(unsigned)ns_tx_acct.orig_called,(unsigned)ns_tx_acct.orig_ret0,(unsigned)ns_tx_acct.orig_ret_nz,(unsigned)ns_probe_valid,(unsigned)ns_eth_up);
 	aw_plugin_log("netstack: v7 diag dns_redir %u mss_clamp %u generic %u frag_fwd %u dhcp_fwd %u dhcp_phone_offer %u arp_fwd %u arp_proxy_assumed %u assumed_gw_dns %u rx_dhcp_deliv %u rx_arp_deliv %u rx_icmp_err %u gw_assumed %u dns_assumed %u title_phone_ip %s",
 		(unsigned)ns_nat.tx_dns_redirected,
 		(unsigned)ns_nat.tx_mss_clamped,
@@ -3259,7 +5183,9 @@ static void netstack_log_status(const char *why)
 		char tpi[16], tti[16];
 		ip_str(ns_nat.cfg.title_phone_ip, tpi);
 		ip_str(ns_nat.dhcp_tentative_ip, tti);
-		aw_plugin_log("netstack: v7.3 diag rx_dhcp_reject %u tx_dhcp_bridge %u tx_dhcp_identity %u tx_dhcp_starved %u learn_reject %u dhcp_collapse %u tx_overlap_local %u rx_arp_req_answered %u usb_stale_cb %u bridge_suppressed %u arp_proxy_suppressed %u gate_repeat_bridge %u gate_repeat_arp %u gate_open dhcp %u arp %u title_phone %s tentative %s rx_data %u l2_da_rw %u arp_da_rw %u tcp53_nat %u decline_fwd %u xid_expired %u arp_ans_rl %u user_evicted %u notify_pending %u gate_close expired %u eth_up %u session %u lan %u fallback id %u bridge %u phone_fresh %u lan_recent %u evict_race %u tx_data_sent %u rx_data_shell %u",
+		/* v8.2: split into 3 lines; the single line exceeded
+		 * the 512-byte log buffer and truncated at 511. */
+		aw_plugin_log("netstack: v7.3 diag a rx_dhcp_reject %u tx_dhcp_bridge %u tx_dhcp_identity %u tx_dhcp_starved %u learn_reject %u dhcp_collapse %u tx_overlap_local %u rx_arp_req_answered %u usb_stale_cb %u",
 			(unsigned)ns_nat.rx_dhcp_reject,
 			(unsigned)ns_nat.tx_dhcp_bridge,
 			(unsigned)ns_nat.tx_dhcp_identity,
@@ -3268,7 +5194,8 @@ static void netstack_log_status(const char *why)
 			(unsigned)ns_nat.dhcp_collapse,
 			(unsigned)ns_nat.tx_overlap_local,
 			(unsigned)ns_nat.rx_arp_req_answered,
-			(unsigned)usb_stale_cb,
+			(unsigned)usb_stale_cb);
+		aw_plugin_log("netstack: v7.3 diag b bridge_suppressed %u arp_proxy_suppressed %u gate_repeat_bridge %u gate_repeat_arp %u gate_open dhcp %u arp %u title_phone %s tentative %s rx_data %u l2_da_rw %u arp_da_rw %u tcp53_nat %u",
 			(unsigned)ns_nat.tx_bridge_suppressed,
 			(unsigned)ns_nat.tx_arp_proxy_suppressed,
 			(unsigned)ns_nat.tx_gate_repeat_bridge,
@@ -3278,7 +5205,8 @@ static void netstack_log_status(const char *why)
 			(unsigned)ns_nat.rx_data_delivered,
 			(unsigned)ns_nat.tx_l2_da_rewritten,
 			(unsigned)ns_nat.tx_arp_da_rewritten,
-			(unsigned)ns_nat.tx_tcp53_nat,
+			(unsigned)ns_nat.tx_tcp53_nat);
+		aw_plugin_log("netstack: v7.3 diag c decline_fwd %u xid_expired %u arp_ans_rl %u user_evicted %u notify_pending %u gate_close expired %u eth_up %u session %u lan %u fallback id %u bridge %u phone_fresh %u lan_recent %u evict_race %u tx_data_sent %u rx_data_shell %u",
 			(unsigned)ns_nat.tx_decline_release_fwd,
 			(unsigned)ns_nat.rx_dhcp_xid_expired,
 			(unsigned)ns_nat.rx_arp_answer_rate_limited,
@@ -3292,19 +5220,19 @@ static void netstack_log_status(const char *why)
 			(unsigned)ns_nat.tx_dhcp_fallback_bridge,
 			(unsigned)ns_phone_fresh_now(),
 			(unsigned)at_nat_lan_recent(&ns_nat, g_ms,
-						    AT_NS_LAN_RECENT_MS),
+						AT_NS_LAN_RECENT_MS),
 			(unsigned)ns_user_evict_race,
 			(unsigned)ns_tx_data_sent,
 			(unsigned)ns_rx_data_delivered_shell);
 	}
-	aw_plugin_log("netstack: v5 diag not_forwarded_no_user %u tx_mirrored %u rx_revalidate_fail %u getlink original %u merged %u answered %u xmit_original %u teardowns %u",
+	aw_plugin_log("netstack: v5 diag not_forwarded_no_user %u tx_mirrored %u rx_revalidate_fail %u getlink original %u merged %u answered %u orig_called %u teardowns %u",
 		(unsigned)ns_tx_not_forwarded_no_user,
 		(unsigned)ns_tx_mirrored,
 		(unsigned)ns_rx_revalidate_fail,
 		(unsigned)ns_getlink_original,
 		(unsigned)ns_getlink_merged,
 		(unsigned)ns_getlink_answered,
-		(unsigned)ns_xmit_original,
+		(unsigned)ns_tx_acct.orig_called,
 		(unsigned)ns_teardown_count);
 	if (g_ns_stage >= 1 && g_ns_stage <= 3) { /* XAM flags read-only here */
 		uint32_t xam = MmIsAddressValid((const void *)(uintptr_t)NS_XAM_NIC_FLAGS) ?
@@ -3603,10 +5531,11 @@ static void netstack_rx_deliver(const uint8_t *eth_in, uint32_t len)
 		AtFrameInfo dfi;
 		if (at_frame_classify(ns_rx_copy, len, &dfi) && dfi.is_dhcp &&
 		    ns_log_cap_dhcp++ < 16)
-			aw_plugin_log("netstack: v7.2 rx_dhcp_delivered msg %u tentative %u title_phone_set %u",
+			aw_plugin_log("netstack: v7.2 rx_dhcp_authenticated msg %u tentative %u title_phone_set %u promoted %u",
 				      (unsigned)dfi.dhcp_msgtype,
 				      (unsigned)(ns_nat.dhcp_tentative_ip != 0),
-				      (unsigned)(ns_nat.cfg.title_phone_ip != 0));
+				      (unsigned)(ns_nat.cfg.title_phone_ip != 0),
+				      (unsigned)ns_nat.rx_dhcp_tentative_promoted);
 	}
 	uint32_t delivered_here = ns_deliver_to_users(ns_rx_copy, len);
 	/* Verified inbound half (v6 stricter): NAT-matched IP frame
@@ -3633,6 +5562,44 @@ static void netstack_rx_deliver(const uint8_t *eth_in, uint32_t len)
 		aw_plugin_log("netstack: v6 verified inbound half: NAT frame delivered to XNet user (len %u), awaiting outbound",
 			(unsigned)len);
 		}
+		/* DHCP path credit, split (P1): an authenticated
+		 * title DHCP OFFER/ACK (nat.c validated chaddr/
+		 * xid/server/yiaddr before DELIVER) earns
+		 * EXTENSION credit even when users=0 after a
+		 * Manager title switch means it cannot be
+		 * delivered yet (v8 log 1126-1189: offers
+		 * returned, rx delivered=0, AUTO-REVERT under
+		 * the panel) -- one more window for a user to
+		 * re-register and finish the exchange. The
+		 * VERIFIED inbound half additionally requires
+		 * actual delivery to a user: zero-delivery
+		 * latching let a later outbound REQUEST forward
+		 * verify forwarding XNet never saw. A later
+		 * delivered data frame latches the half via the
+		 * data path above; verified still needs a later
+		 * outbound frame in tx_drain. NAK/pre-release/
+		 * force earn nothing. */
+		if (ethertype == 0x0800 && dhcp_any &&
+		    at_ns_dhcp_path_credit(vfi.dhcp_msgtype, true,
+					   ns_release_evidence_now(),
+					   ns_force_revert)) {
+			ns_rx_dhcp_ack_delivered_shell++;
+			if (!ns_inbound_seen &&
+			    at_ns_dhcp_verified_credit(
+				    vfi.dhcp_msgtype, true,
+				    delivered_here > 0,
+				    ns_release_evidence_now(),
+				    ns_force_revert)) {
+				ns_inbound_seen = true;
+				aw_plugin_log("netstack: verified inbound half: authenticated title DHCP msg %u delivered_users %u, awaiting outbound",
+					      (unsigned)vfi.dhcp_msgtype,
+					      (unsigned)delivered_here);
+			} else if (!ns_inbound_seen &&
+				   ns_log_cap_dhcp++ < 16) {
+				aw_plugin_log("netstack: DHCP msg %u authenticated but delivered_users 0: extension credit only, verified half NOT latched",
+					      (unsigned)vfi.dhcp_msgtype);
+			}
+		}
 	}
 }
 // TX queue drain, plugin thread only (from pump). Bounded per call
@@ -3646,7 +5613,7 @@ static void netstack_tx_drain(void)
 		ns_flush_requested = false;
 		for (int i = 0; i < NS_TX_SLOTS; i++)
 			if (__sync_bool_compare_and_swap(&ns_tx[i].state, 2, 0))
-				ns_tx_flushed++;
+				at_tx_acct_flush(&ns_tx_acct);
 	}
 	if (!device_present ||
 	    (!(g_netstack_active && g_link_active) &&
@@ -3658,29 +5625,47 @@ static void netstack_tx_drain(void)
 	 * (bounded 64 iterations). */
 	{
 		bool bulk_q = false;
-		for (int q = 0; q < NS_TX_SLOTS; q++)
+		for (int q = 0; q < NS_TX_SLOTS && !bulk_q; q++)
 			if (ns_tx[q].state == 2 && !ns_tx[q].prio) bulk_q = true;
 		uint32_t prio_budget = at_ns_queue_prio_budget(16, bulk_q);
 		uint32_t prio_used = 0, sent = 0;
 	for (int iter = 0; iter < 64 && sent < 16; iter++) {
-		int i = -1; uint32_t best_seq = 0xffffffffu;
-		bool want_prio = prio_used < prio_budget;
-		for (int pass = 0; pass < 2 && i < 0; pass++) {
-			bool cls = pass == 0 ? want_prio : !want_prio;
+		/* Track 3 opt: one scan tracking the best (min
+		 * seq) slot of each class, instead of up to two
+		 * 64-slot scans per pick; slots are ~1.5 KB apart
+		 * so each scan is cache-hostile. Pick rule is
+		 * unchanged: prio while under budget, else bulk,
+		 * falling back to the other class when empty. */
+		int i;
+		{
+			int best_prio = -1, best_bulk = -1;
+			uint32_t seq_prio = 0xffffffffu;
+			uint32_t seq_bulk = 0xffffffffu;
 			for (int q = 0; q < NS_TX_SLOTS; q++) {
-				if (ns_tx[q].state != 2 || ns_tx[q].prio != cls)
+				if (ns_tx[q].state != 2)
 					continue;
-				if (ns_tx[q].seq < best_seq) {
-					best_seq = ns_tx[q].seq; i = q;
+				if (ns_tx[q].prio) {
+					if (ns_tx[q].seq < seq_prio) {
+						seq_prio = ns_tx[q].seq;
+						best_prio = q;
+					}
+				} else if (ns_tx[q].seq < seq_bulk) {
+					seq_bulk = ns_tx[q].seq;
+					best_bulk = q;
 				}
 			}
+			i = (prio_used < prio_budget && best_prio >= 0) ?
+				best_prio :
+				best_bulk >= 0 ? best_bulk : best_prio;
 		}
 		if (i < 0) break;
 		if (!__sync_bool_compare_and_swap(&ns_tx[i].state, 2, 3))
 			continue;
+		at_tx_acct_drain(&ns_tx_acct); /* v8.2 accounting */
 		if (ns_tx[i].prio) prio_used++;
 		bool ok = false;
 		uint32_t tx_data_before = ns_nat.tx_nat_forwarded;
+		uint32_t tx_dhcp_before = ns_nat.tx_dhcp_forwarded;
 		ns_sample_frame(0, ns_tx[i].data, ns_tx[i].len);
 		if (g_ns_stage == 2) {
 			/* Stage B mirror: legacy translate path. */
@@ -3707,6 +5692,7 @@ static void netstack_tx_drain(void)
 			uint32_t act = at_nat_outbound(&ns_nat,
 				ns_tx[i].data, ns_tx[i].len, wired_down,
 				g_ms, reply, sizeof reply, &reply_len);
+			at_tx_acct_action(&ns_tx_acct, act); /* v8.2 */
 			if (act == AT_NAT_TX_FORWARD) {
 				ok = tx_eth(ns_tx[i].data, ns_tx[i].len);
 				if (ok) {
@@ -3728,14 +5714,16 @@ static void netstack_tx_drain(void)
 					(unsigned)ns_nat.tx_arp_proxy,
 					(unsigned)ns_nat.tx_dhcp_answered);
 			}
-			/* LOCAL_ONLY/DROP: counted in ns_nat, no phone
+			/* LOCAL_ONLY/DROP: counted in ns_nat + v8.2
+			 * tx actions, no phone
 			 * send. Original already carried it (mirror-
 			 * complete hook), LAN/FTP unaffected. */
 		}
 		if (ok) sent++;
 		__sync_lock_release(&ns_tx[i].state);
 		if (ok && g_ns_stage == 3 && g_netstack_active &&
-		    ns_nat.tx_nat_forwarded > tx_data_before &&
+		    (ns_nat.tx_nat_forwarded > tx_data_before ||
+		     ns_nat.tx_dhcp_forwarded > tx_dhcp_before) &&
 		    ns_release_evidence_now() &&
 		    ns_inbound_seen && !ns_verified_inbound &&
 		    !ns_force_revert) {
@@ -3781,7 +5769,10 @@ static bool ns_frame_plausible(uint32_t ptr, uint32_t len)
 		return true;
 	return memcmp(eth + 6, our_mac, 6) == 0;
 }
-static bool ns_queue_tx(uint32_t frame_ptr, uint32_t len)
+/* Returns 1 queued, 0 dropped/full, -1 LAN-bulk skip
+ * (v8.2: a skip is not queued and must not be counted
+ * mirrored; tx_skip_lan_hook counts it instead). */
+static int32_t ns_queue_tx(uint32_t frame_ptr, uint32_t len)
 {
 	/* v6 priority: ARP/DHCP/DNS/ICMP may use all 64 slots, bulk
 	 * only first 48, so control frames are never queue-dropped
@@ -3805,17 +5796,19 @@ static bool ns_queue_tx(uint32_t frame_ptr, uint32_t len)
 	    fi.src_ip == ns_nat.cfg.title_ip) {
 		ns_nat.tx_lan_local++;
 		at_nat_note_lan_frame(&ns_nat, g_ms);
-		return true;
+		at_tx_acct_skip_lan(&ns_tx_acct);
+		return -1;
 	}
 	if (prio) {
 		/* P2 prio enqueue cap: leave >=16 bulk slots */
 		uint32_t prio_q = 0;
-		for (int q = 0; q < NS_TX_SLOTS; q++)
+		/* Track 3 opt: only the >=48 verdict is used. */
+		for (int q = 0; q < NS_TX_SLOTS && prio_q < 48u; q++)
 			if (ns_tx[q].state && ns_tx[q].prio)
 				prio_q++;
 		if (prio_q >= 48u) {
 			ns_tx_dropped++;
-			return false;
+			return 0;
 		}
 	}
 	for (int pass = 0; pass < 2; pass++) {
@@ -3825,7 +5818,11 @@ static bool ns_queue_tx(uint32_t frame_ptr, uint32_t len)
 		if (prio && pass == 1 && (ii < 16 || ii >= 64)) continue;
 		if (!prio && ii >= 48) continue;
 		if (i < 0 || i >= NS_TX_SLOTS) continue;
-		if (!__sync_bool_compare_and_swap(&ns_tx[i].state, 0, 1))
+		/* Track 3 opt: plain state read first so occupied
+		 * slots cost no atomic RMW in hook context; the
+		 * CAS still arbitrates the actual claim. */
+		if (ns_tx[i].state != 0 ||
+		    !__sync_bool_compare_and_swap(&ns_tx[i].state, 0, 1))
 			continue;
 		ns_tx[i].len = len;
 		ns_tx[i].seq = __sync_fetch_and_add(&ns_tx_seq, 1);
@@ -3833,12 +5830,12 @@ static bool ns_queue_tx(uint32_t frame_ptr, uint32_t len)
 		memcpy(ns_tx[i].data, (const void *)(uintptr_t)frame_ptr, len);
 		__sync_synchronize();
 		ns_tx[i].state = 2;
-		ns_tx_queued++;
-		return true;
+		at_tx_acct_enqueue(&ns_tx_acct);
+		return 1;
 	}
 	}
 	ns_tx_dropped++;
-	return false;
+	return 0;
 }
 static uint32_t ns_hook_common(int idx, uint32_t a0, uint32_t a1, uint32_t a2,
 	uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7)
@@ -3973,9 +5970,12 @@ static uint32_t ns_hook_common(int idx, uint32_t a0, uint32_t a1, uint32_t a2,
 				else if (ns_stageb_mirror_queued >=
 				    AT_NS_STAGEB_MIRROR_CAP)
 					ns_stageb_mirror_capped++;
-				else if (ns_queue_tx(frame_ptr, frame_len))
-					ns_stageb_mirror_queued++;
-				else ns_mirror_skip_queue++;
+				else {
+					int32_t qr = ns_queue_tx(frame_ptr, frame_len);
+					if (qr > 0) ns_stageb_mirror_queued++;
+					else if (qr == 0) ns_mirror_skip_queue++;
+					/* qr < 0: LAN skip, tx_skip_lan_hook counted */
+				}
 			}
 		}
 		if (h->installed || h->target) {
@@ -3986,7 +5986,7 @@ static uint32_t ns_hook_common(int idx, uint32_t a0, uint32_t a1, uint32_t a2,
 			 * hid the original's real encoding. */
 			if (idx == NS_H_XMIT) {
 				h->last_ret = ret;
-				ns_xmit_original++;
+				at_tx_acct_orig(&ns_tx_acct, ret);
 			} else if (idx == NS_H_GETLINK) {
 				h->last_ret = ret;
 				ns_getlink_orig_ret = ret;
@@ -4011,6 +6011,7 @@ static uint32_t ns_hook_common(int idx, uint32_t a0, uint32_t a1, uint32_t a2,
 		ns_reentrant++;
 		__sync_sub_and_fetch(&ns_hook_depth, 1);
 		uint32_t r = ns_call_original(idx,a0,a1,a2,a3,a4,a5,a6,a7);
+		if (idx == NS_H_XMIT) at_tx_acct_orig(&ns_tx_acct, r);
 		h->last_ret = r; return r;
 	}
 	if (idx != NS_H_DETACH &&
@@ -4102,7 +6103,7 @@ static uint32_t ns_hook_common(int idx, uint32_t a0, uint32_t a1, uint32_t a2,
 			if (at_ns_xmit_decide(true, true, true,
 					      sender_known) ==
 			    AT_NS_XMIT_FORWARD_ORIGINAL) {
-				if (ns_queue_tx(args[i], args[i + 1]))
+				if (ns_queue_tx(args[i], args[i + 1]) > 0)
 					ns_tx_mirrored++;
 				if (!sender_known)
 					ns_tx_not_forwarded_no_user++;
@@ -4122,9 +6123,8 @@ static uint32_t ns_hook_common(int idx, uint32_t a0, uint32_t a1, uint32_t a2,
 			g_netstack_active && g_link_active);
 	}
 	h->last_ret = ret;
-	if (idx == NS_H_XMIT) {
-		if (ret) ns_xmit_orig_err++; else ns_xmit_orig_ok++;
-	}
+	if (idx == NS_H_XMIT)
+		at_tx_acct_orig(&ns_tx_acct, ret);
 	__sync_sub_and_fetch(&ns_hook_depth, 1);
 	return ret;
 }
@@ -4633,15 +6633,17 @@ static void netstack_on_session_end(void)
 	ns_reset_log_caps();
 	for (int i = 0; i < NS_TX_SLOTS; i++)
 		if (__sync_bool_compare_and_swap(&ns_tx[i].state, 2, 0))
-			ns_tx_flushed++;
+			at_tx_acct_flush(&ns_tx_acct);
 	if (ns_nat_inited) at_nat_session_end(&ns_nat);
 	ns_verified_inbound = false;
+	ui_verified_before_off = false;
 	ns_inbound_seen = false;
 	ns_revert_released = false;
 	ns_revert_extended = false;
 	ns_notify_pending_count = 0;
 	ns_ext_snap_tx = ns_tx_data_sent;
 	ns_ext_snap_rx = ns_rx_data_delivered_shell;
+	ns_ext_snap_ack = ns_rx_dhcp_ack_delivered_shell;
 	ns_link_cycle_up_at_ms = 0;
 	if (g_netstack_enabled && g_netstack_active && g_link_active) {
 		aw_plugin_log("netstack: v2 session ended while stage C active, link down (pass-through until replug)");
@@ -4657,20 +6659,33 @@ static void netstack_park_if_installed(void)
 {
 	while (ns_stagea_state == 1 || ns_stagea_state == 2) {
 		aw_plugin_log("netstack: disable requested but v2 stage installer state %u next %u; waiting for it to finish",
-			(unsigned)ns_stagea_state, (unsigned)ns_stagea_next);
+			      (unsigned)ns_stagea_state, (unsigned)ns_stagea_next);
 		int64_t d = -100000000LL; /* 10 s */
 		KeDelayExecutionThread(0, 0, &d);
 		g_ms += 10000;
 		netstack_poll();
+		ui_poll();
+		guide_poll();
 	}
-	if (!g_netstack_installed && !ns_interface_claimed)
+	/* Guide hooks count too (P0-6): hud thunks jump into
+	 * this plugin, and even after an unpatch a hud thread
+	 * may be in-flight in a hook. Ever-installed parks
+	 * resident; reboot to unload. */
+	if (!g_netstack_installed && !ns_interface_claimed &&
+	    !guide_ever_installed)
 		return;
-	aw_plugin_log("netstack: disable requested but detours/interface claim are live; staying resident (reboot to unload)");
+	aw_plugin_log("plugin: disable requested but live hooks/claim are installed (netstack=%u claimed=%u guide_ever_installed=%u guide_patched=%u); staying resident (reboot to unload)",
+		      (unsigned)g_netstack_installed,
+		      (unsigned)ns_interface_claimed,
+		      (unsigned)guide_ever_installed,
+		      (unsigned)guide_patched);
 	for (;;) {
 		int64_t d = -100000000LL; /* 10 s */
 		KeDelayExecutionThread(0, 0, &d);
 		g_ms += 10000;
 		netstack_poll();
+		ui_poll();
+		guide_poll();
 	}
 }
 /* One RNDIS control command: SEND_ENCAPSULATED_COMMAND, then poll
@@ -4833,9 +6848,29 @@ static bool guard_boot(void)
 static void park_until_remove(uint32_t gen, const char *why)
 {
 	aw_plugin_log("session: parked (%s) until phone unplugged/re-enumerates or disable flag", why);
+	ui_parked = true;
+	ui_session_phase = UI_PHASE_PARKED;
+	/* Only pre-endpoint parks can re-run the session in place
+	 * on a Manager reconnect; later parks need a replug
+	 * (endpoints/RNDIS already open, re-open unproven). */
+	ui_park_rerunnable = !strcmp(why, "config-fail") ||
+			     !strcmp(why, "no-rndis");
 	uint32_t hb = 0;
 	while (session_alive(gen)) {
 		sleep_ms(250);
+		ui_poll();
+		guide_probe_poll();
+		guide_poll();
+		if (ui_reconnect_pending) {
+			ui_reconnect_pending = false;
+			if (ui_park_rerunnable) {
+				aw_plugin_log("ui: reconnect accepted in park (%s), re-running session", why);
+				ui_rerun_session = true;
+				ui_parked = false;
+				return;
+			}
+			aw_plugin_log("ui: reconnect in park (%s) cannot re-drive USB, replug needed", why);
+		}
 		if (g_netstack_enabled)
 			netstack_poll();
 		if (++hb % 40 == 0) {
@@ -4848,6 +6883,7 @@ static void park_until_remove(uint32_t gen, const char *why)
 				      strlen(mbuf));
 		}
 	}
+	ui_parked = false;
 }
 
 static bool open_ep_tracked(uint32_t gen, uint8_t addr, uint8_t type,
@@ -4885,6 +6921,15 @@ static void run_session(uint32_t gen)
 	ping_replies = 0; ping_seen = false; ping_last_ms = 0;
 	dhcp_ack_seen = false; dhcp_ack_ms = 0;
 	rx_frames = rx_bytes = 0;
+	tx_bytes = 0;
+	ui_counter_gen++;
+	ping_send_ms = 0;
+	ping_rtt_ms = -1;
+	ui_session_phase = UI_PHASE_CONFIG;
+	ui_error_reason = AT_STATUS_REASON_NONE;
+	ui_rndis_found = false;
+	ui_rndis_ready = false;
+	ui_reconnect_pending = false;
 	arp_req_seen = 0;
 	g_ns_link_ready = false;
 	aw_snprintf(plug_layout, sizeof plug_layout, "none");
@@ -4914,6 +6959,7 @@ static void run_session(uint32_t gen)
 		breadcrumb_ex("USB config failed - unplug phone, plug again", true);
 		plug_record("config-fail");
 		netstack_on_session_end();
+		ui_error_reason = AT_STATUS_REASON_USB_CONFIG_FAILED;
 		park_until_remove(gen, "config-fail");
 		return;
 	}
@@ -4931,6 +6977,8 @@ static void run_session(uint32_t gen)
 		park_until_remove(gen, "no-rndis");
 		return;
 	}
+	ui_rndis_found = true;
+	ui_session_phase = UI_PHASE_RNDIS;
 	aw_snprintf(plug_layout, sizeof plug_layout,
 		    "ctrl%d(%02X/%02X/%02X,int%02X) data%d(in%02X/%u,out%02X/%u)",
 		    (int)layout.control_interface, layout.control_class,
@@ -4950,6 +6998,7 @@ static void run_session(uint32_t gen)
 		breadcrumb_ex("Endpoint open failed - send log", true);
 		plug_record("ep-open-fail");
 		netstack_on_session_end();
+		ui_error_reason = AT_STATUS_REASON_ENDPOINT_FAILED;
 		park_until_remove(gen, "ep-open-fail");
 		return;
 	}
@@ -4982,6 +7031,7 @@ static void run_session(uint32_t gen)
 		breadcrumb_ex("RNDIS init failed - toggle USB tethering off/on", true);
 		plug_record("rndis-init-fail");
 		netstack_on_session_end();
+		ui_error_reason = AT_STATUS_REASON_RNDIS_INIT_FAILED;
 		park_until_remove(gen, "rndis-init-fail");
 		return;
 	}
@@ -5023,6 +7073,7 @@ static void run_session(uint32_t gen)
 		breadcrumb_ex("RNDIS MAC query failed - send log", true);
 		plug_record("mac-query-fail");
 		netstack_on_session_end();
+		ui_error_reason = AT_STATUS_REASON_MAC_QUERY_FAILED;
 		park_until_remove(gen, "mac-query-fail");
 		return;
 	}
@@ -5043,11 +7094,14 @@ static void run_session(uint32_t gen)
 		breadcrumb_ex("RNDIS filter set failed - send log", true);
 		plug_record("set-filter-fail");
 		netstack_on_session_end();
+		ui_error_reason = AT_STATUS_REASON_FILTER_FAILED;
 		park_until_remove(gen, "set-filter-fail");
 		return;
 	}
 	aw_plugin_log("rndis: packet filter 0x%02X set, data path open",
 		      (unsigned)RNDIS_DEFAULT_FILTER);
+	ui_rndis_ready = true;
+	ui_session_phase = UI_PHASE_DHCP;
 	breadcrumb("RNDIS ready - DHCP");
 
 	/* DHCP DISCOVER/OFFER/REQUEST/ACK over bulk. */
@@ -5088,6 +7142,7 @@ static void run_session(uint32_t gen)
 		breadcrumb_ex("DHCP failed - is mobile data/Wi-Fi on phone on? Toggle tethering", true);
 		plug_record("dhcp-fail");
 		netstack_on_session_end();
+		ui_error_reason = AT_STATUS_REASON_DHCP_FAILED;
 		park_until_remove(gen, "dhcp-fail");
 		return;
 	}
@@ -5117,6 +7172,7 @@ static void run_session(uint32_t gen)
 						ping_id, seq);
 			aw_plugin_log("ping: echo %u to %s", (unsigned)seq,
 				      gw_s);
+			ping_send_ms = g_ms;
 			tx_eth(frame, n);
 			pump(gen, 1000);
 		}
@@ -5150,11 +7206,32 @@ static void run_session(uint32_t gen)
 	}
 
 	/* Connected pump: RX, keepalive, heartbeat, DHCP renew. */
+	ui_session_phase = UI_PHASE_CONNECTED;
 	uint32_t last_keepalive = g_ms, last_heartbeat = g_ms;
 	uint32_t keepalive_misses = 0;
 	while (session_alive(gen)) {
 		if (!pump(gen, 100))
 			break;
+		if (ui_reconnect_pending) {
+			/* Manager reconnect while connected: refresh
+			 * the IP session in place via the existing
+			 * renew path + a gateway ping. USB/RNDIS is
+			 * not torn down (re-open unproven). */
+			ui_reconnect_pending = false;
+			aw_plugin_log("ui: reconnect accepted, forcing DHCP renew + gateway ping");
+			dhcp_renew_at_ms = g_ms;
+			if (gw_mac_known && dhcp_gateway && conn_ip) {
+				n = eth_build_icmp_echo(frame, sizeof frame,
+						our_mac, gw_mac, conn_ip,
+						dhcp_gateway, ping_id,
+						(uint16_t)(0x7F00u |
+							   (g_ms >> 4 & 0xFFu)));
+				if (n) {
+					ping_send_ms = g_ms;
+					tx_eth(frame, n);
+				}
+			}
+		}
 		if (g_ms - last_heartbeat >= 10000) {
 			last_heartbeat = g_ms;
 			char mbuf[384], nsbuf[192];
@@ -5184,8 +7261,10 @@ static void run_session(uint32_t gen)
 					our_mac, gw_mac, conn_ip,
 					dhcp_gateway, ping_id,
 					(uint16_t)(0x40 + ++hb_ping_seq));
-				if (n)
+				if (n) {
+					ping_send_ms = g_ms;
 					tx_eth(frame, n);
+				}
 				if (!g_ns_link_ready)
 					aw_plugin_log("netstack: v2 link gate blocked, gateway ping retry sent (replies %u)",
 						(unsigned)ping_replies);
@@ -5482,12 +7561,14 @@ void plugin_main(HANDLE module)
 	bool guard_ok = guard_boot();
 	breadcrumb_ex(guard_ok ? "started - plug phone, enable USB tethering"
 			       : "SAFE MODE (boot guard)", true);
+	ui_safe_mode = !guard_ok;
 	if (!guard_ok) {
 		uint32_t hb = 0;
 		while (!plugin_disabled()) {
 			int64_t d = -10000000LL;
 			KeDelayExecutionThread(0, 0, &d);
 			g_ms += 1000;
+			ui_poll(); /* status shows SAFE MODE honestly */
 			if (++hb % 10 == 0) {
 				char mbuf[320], nsbuf[192];
 				ns_counters_str(nsbuf, sizeof nsbuf);
@@ -5505,8 +7586,10 @@ void plugin_main(HANDLE module)
 		netstack_stagea_install(); /* schedule only: 60 s settle, one-by-one */
 	if (!resolve_all()) {
 		aw_plugin_log("plugin: missing ordinals, unloading");
-		if (g_netstack_enabled)
-			netstack_park_if_installed();
+		/* Park if anything live was installed (netstack
+		 * installer may be running; guide hooks cannot
+		 * exist yet but the check is unconditional). */
+		netstack_park_if_installed();
 		return;
 	}
 	{ int64_t d = -80000000LL; KeDelayExecutionThread(0, 0, &d); g_ms += 8000; }
@@ -5524,6 +7607,9 @@ void plugin_main(HANDLE module)
 	while (!plugin_disabled()) {
 		if (g_netstack_enabled)
 			netstack_poll();
+		ui_poll();
+		guide_probe_poll();
+		guide_poll();
 		rescan_poll();
 		if (remove_count != last_removes) {
 			last_removes = remove_count;
@@ -5539,6 +7625,15 @@ void plugin_main(HANDLE module)
 			/* Session blocks until remove/disable (parked
 			 * failures included): one phone, one session. */
 			run_session(device_gen);
+			ui_session_phase = UI_PHASE_NONE;
+			if (ui_rerun_session) {
+				/* Manager reconnect from a pre-endpoint
+				 * park: same gen, run the session again. */
+				ui_rerun_session = false;
+				if (device_present && device_handle &&
+				    device_gen == handled_gen)
+					handled_gen = 0;
+			}
 			continue;
 		}
 		sleep_ms(250);
@@ -5557,8 +7652,7 @@ void plugin_main(HANDLE module)
 		}
 	}
 	aw_plugin_log("plugin: disable flag seen, unregistering");
-	if (g_netstack_enabled)
-		netstack_park_if_installed(); /* resident if detours live */
+	netstack_park_if_installed(); /* resident if hooks live */
 	aw_usbd_unregister(&driver_object);
 	sleep_ms(1000);
 	aw_plugin_log("plugin: unloaded");

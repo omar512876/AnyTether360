@@ -20,3 +20,5 @@ AnyTether360.log
 *.swp
 *~
 .DS_Store
+__pycache__/
+*.pyc

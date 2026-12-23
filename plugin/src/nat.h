@@ -4,7 +4,7 @@
 // Problem proven on console in v5: Stage C forwarding moves frames
 // both ways (tx mirrored 93, rx delivered 12, users=1), but Aurora
 // still says no internet on Ethernet-pull. The title stack keeps its
-// router-subnet identity (e.g. 192.168.1.213, gateway/DNS = router)
+// router-subnet identity (e.g. 192.168.1.50, gateway/DNS = router)
 // while the phone NAT only routes its own DHCP subnet
 // (10.177.121.0/24, plugin lease .245, gateway .180). Mirrored frames
 // carried the router-subnet source IP into the phone NAT, so replies
@@ -87,6 +87,11 @@ typedef struct {
 typedef struct {
 	AtNatConfig cfg;
 	AtNatMapping map[AT_NAT_MAPPINGS];
+	/* Last-flow cache indices into map[] (validated on
+	 * every use; 0 after init/flush is just a miss).
+	 * Purely a scan shortcut: no semantic state. */
+	uint16_t map_cache_out;
+	uint16_t map_cache_in;
 	/* diagnostics: every path counted, drop reasons named */
 	uint32_t tx_seen, tx_arp, tx_dhcp, tx_dns, tx_tcp, tx_udp,
 		tx_icmp, tx_other_ip, tx_non_ip, tx_bcast_mcast;
@@ -133,11 +138,18 @@ typedef struct {
 	uint32_t tx_gate_close_expired, tx_gate_close_eth_up;
 	uint32_t tx_gate_close_session, tx_gate_close_lan;
 	uint32_t tx_title_phone_expired;
+	/* v8.2 accounting only: ARP for a LAN peer (title
+	 * subnet, not gw/dns) drained LOCAL_ONLY. Eth-in
+	 * hardware: 21 such frames had no counter, so a
+	 * healthy local drain looked like a TX stall.
+	 * Classification/gating unchanged. */
+	uint32_t tx_arp_lan_local;
 	uint32_t tx_dhcp_fallback_identity, tx_dhcp_fallback_bridge;
 	uint32_t dhcp_suppressed_ms, dhcp_suppressed_len;
 	uint8_t dhcp_suppressed_frame[512];
 	bool pending_tcp53, pending_l2_da, pending_arp_da;
 	bool bypass_blocked; /* LAN/eth-up closed title-phone bypass */
+	uint32_t rx_dhcp_tentative_promoted;
 } AtNatState;
 /* v7.1 helpers (host-tested): identity validation + session clear */
 bool at_nat_identity_valid(uint32_t title_ip, uint32_t gw, uint32_t dns,

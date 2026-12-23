@@ -229,6 +229,54 @@ uint32_t at_ns_linkstate_decide(uint32_t a0, uint32_t a1,
 uint32_t at_ns_xam_claim(uint32_t flags, bool *ok);
 uint32_t at_ns_xam_unclaim(uint32_t flags, bool *ok);
 
+/* ---- v8.2 TX queue accounting (counters only) ----
+ * Hardware eth-in verdict: 38 queued frames all drained
+ * LOCAL_ONLY (21 ARP to a LAN peer, 17 multicast), sent=0
+ * was correct, but the old counters could not prove it:
+ * completed/no-complete were dead (never incremented),
+ * queued was cumulative with no depth gauge, and a LAN
+ * bulk skip in the hook was counted as mirrored. This
+ * struct is the single accounting the shell logs:
+ *   invariant: queued == drained + depth + flushed
+ * at any quiescent snapshot. drained counts slots picked
+ * by the drain (any NAT action); local_only/nat_drop/
+ * reply_title split the Stage C drain actions (action
+ * values mirror nat.h AT_NAT_TX_* without including it);
+ * orig_* counts NicXmit original calls and their returns
+ * (the mirror-complete completion evidence, replacing the
+ * dead completed/no-complete pair); skip_lan_hook counts
+ * hook LAN-bulk skips, which are NOT queued/mirrored.
+ * All updates are atomic RMWs: enqueue/orig/skip run in
+ * hook (DPC) context, drain/flush on the plugin thread.
+ * No classification or gating decision reads these. */
+typedef struct {
+	uint32_t queued;       /* copies enqueued (cumulative) */
+	uint32_t drained;      /* slots picked by drain */
+	uint32_t flushed;      /* ready slots flushed undrained */
+	uint32_t depth;        /* gauge: ready slots now */
+	uint32_t depth_highwater;
+	uint32_t local_only;   /* drain action LOCAL_ONLY */
+	uint32_t nat_drop;     /* drain action DROP */
+	uint32_t reply_title;  /* drain action REPLY_TO_TITLE */
+	uint32_t orig_called;  /* NicXmit original calls */
+	uint32_t orig_ret0;
+	uint32_t orig_ret_nz;
+	uint32_t skip_lan_hook; /* LAN bulk not queued in hook */
+} AtTxAccounting;
+void at_tx_acct_enqueue(AtTxAccounting *a);
+void at_tx_acct_drain(AtTxAccounting *a);
+void at_tx_acct_flush(AtTxAccounting *a);
+/* nat_action: AT_NAT_TX_* value (0 local, 1 forward,
+ * 2 reply, 3 drop); forward counts nothing here (sent/
+ * failed are the shell's phone-TX counters). */
+void at_tx_acct_action(AtTxAccounting *a, uint32_t nat_action);
+void at_tx_acct_orig(AtTxAccounting *a, uint32_t ret);
+void at_tx_acct_skip_lan(AtTxAccounting *a);
+/* queued - drained - depth - flushed from a retried
+ * snapshot (0 when consistent; a hook enqueue racing the
+ * snapshot can still leave a small transient residual). */
+int32_t at_tx_acct_residual(const AtTxAccounting *a);
+
 #endif
 
 /* v7.2 Flow B GetLinkState: wired evidence (below) + phone
@@ -274,6 +322,17 @@ bool at_ns_release_rising(bool prev_release, bool now_release);
  * increment after delivery/TX success, never raw NAT counters. */
 bool at_ns_extension_credit(uint32_t snap_tx, uint32_t cur_tx,
 			    uint32_t snap_rx, uint32_t cur_rx);
+/* DHCP verified-credit (bug-track gap): a title DHCP ACK
+ * (msgtype 5) actually delivered to an XNet user, with
+ * Ethernet-out release evidence and no force-revert, is
+ * the verified inbound half -- the phone answered the
+ * title through us. OFFER/NAK, undelivered ACKs, locally
+ * generated identity answers (never on this rx path) and
+ * pre-release (Ethernet-in) ACKs earn nothing. Verified
+ * still requires a later outbound NAT-forwarded frame;
+ * the ACK alone only earns extension credit. */
+bool at_ns_dhcp_ack_credit(uint32_t dhcp_msgtype, bool delivered,
+			   bool release_evidence, bool force_revert);
 /* Registry (F5): duplicate re-register refreshes reg_ms;
  * eviction victim must still be the validated identity. */
 uint32_t at_ns_reg_refresh_ms(uint32_t now_ms);
@@ -281,3 +340,70 @@ bool at_ns_user_identity_eq(uint32_t user1, uint32_t attach1,
 			    uint32_t recv1, uint32_t link1, uint32_t xcomp1,
 			    uint32_t user2, uint32_t attach2,
 			    uint32_t recv2, uint32_t link2, uint32_t xcomp2);
+
+/* ---- v8 log-forensics fixes (v8-ui-flowB.log) ----
+ * Boot 810-1267: ACTIVE users=1 verified=0, title switch to
+ * the Manager unregistered the only user (line 1121), title
+ * DISCOVERs were bridged to the phone (tx_dhcp_bridge=7) and
+ * authenticated OFFERs came back (rx_dhcp_deliv=7) but could
+ * not be delivered (rx delivered=0, no-user=7), so no ACK,
+ * no data NAT, no extension credit, AUTO-REVERT at line 1189
+ * under the panel. An OFFER that NAT authenticated (title
+ * chaddr + outstanding xid + phone server + phone-subnet
+ * yiaddr, nat.c) proves the phone answered through us, so it
+ * earns EXTENSION credit (one more revert window for a user
+ * to re-register and finish the exchange) even undelivered.
+ * It must NOT latch the verified inbound half: with zero
+ * delivery the title never saw the lease, and a later
+ * outbound REQUEST/DISCOVER forward would otherwise verify
+ * forwarding that never reached XNet (P1). The verified
+ * half requires actual delivery to a user (below), or a
+ * later delivered data frame (the shell's data path latches
+ * it independently). Both credits stay gated on
+ * Ethernet-out release evidence and never under
+ * force-revert (the force proof must still revert). */
+bool at_ns_dhcp_path_credit(uint32_t dhcp_msgtype, bool authenticated,
+			    bool release_evidence, bool force_revert);
+/* Verified inbound half from DHCP: authenticated OFFER/ACK
+ * actually delivered to >=1 XNet user. Undelivered earns
+ * extension only (above), never this. */
+bool at_ns_dhcp_verified_credit(uint32_t dhcp_msgtype,
+				bool authenticated, bool delivered,
+				bool release_evidence,
+				bool force_revert);
+/* Title-switch grace: opening the Manager (or any title)
+ * while ACTIVE-but-unverified re-arms the 120 s window so
+ * the panel cannot be reverted under the user before the
+ * new title's stack generates traffic. Capped per link-up
+ * so title-hopping cannot defer a genuinely dead path
+ * forever; force-revert and verified paths get no grace. */
+#define AT_NS_TITLE_SWITCH_GRACE_MAX 4u
+bool at_ns_title_switch_grace(bool active, bool link_active,
+			      bool verified, bool force_revert,
+			      uint32_t grace_count);
+/* ACTIVE with zero registered users: re-walk cadence. The
+ * old 60 s throttle (plus a 10 s status gate) could leave
+ * users=0 for most of the 120 s revert window after a
+ * title switch unregistered the sole user. */
+#define AT_NS_USERS0_WALK_MS 15000u
+bool at_ns_users0_walk_due(uint32_t last_walk_ms, uint32_t now_ms,
+			   bool active, uint32_t user_count);
+/* Revert clock runs only once the phone link is ready
+ * (CONNECTED lease+gw+ping) AND release evidence exists;
+ * activation can precede the CONNECTED stage print while
+ * Ethernet is in and title IP is still LAN (log 1040-1122),
+ * and that time must not consume the 120 s window. Force
+ * file runs regardless (staged proof). */
+bool at_ns_revert_clock_runs(bool link_ready, bool release,
+			     bool force_revert);
+/* Log rotation must key on estimated file size, not bytes
+ * appended this boot: a 200 KB log at boot plus 256 KB of
+ * appends reached ~456 KB before rotating (boot-only
+ * rotation already let it reach 290 KB, log line 1). */
+bool at_ns_log_rotate_due(uint32_t file_bytes, uint32_t max_bytes);
+/* Log ring truncation: bytes to drop from the front so at
+ * most keep_bytes remain, aligned forward to a line
+ * boundary (snapshot must not start mid-line). Returns
+ * len (drop all) when no boundary exists in the kept span. */
+uint32_t at_ns_log_ring_drop(const char *buf, uint32_t len,
+			     uint32_t keep_bytes);

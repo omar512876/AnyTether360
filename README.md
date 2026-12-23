@@ -1,125 +1,84 @@
 # AnyTether360
 
-**Use your phone's USB tethering as the network connection on a homebrew Xbox 360.**
+Use a phone's USB tethering as the network connection on a
+homebrew Xbox 360. Plug the phone into a front USB port, turn on
+USB tethering, and the console gets internet through the phone.
+No adapter to buy, no Wi-Fi password.
 
-Plug a Samsung/Android phone into a front USB port of the console with a
-regular USB cable, turn on **USB tethering** on the phone, and the Xbox
-gets a network connection through the phone — the same "USB Ethernet"
-the phone already gives a PC, now spoken by a DashLaunch plugin.
-No adapter to buy, no Wi-Fi password anywhere.
+Status: v8.2 proven on hardware (2026-12-23, PeerSlop, dashboard
+17559, Aurora, Samsung Galaxy A15): Flow B gives Aurora a
+phone-subnet lease and online features; Manager ONLINE steady
+(no ONLINE/STALE flicker), no revert under the panel 2 min+.
+Guide → Media row is staged (probe/row/panel, off by default),
+not proven yet. Throughput optimization and repo cleanup pending.
+Replace plugin and Manager together (status format grew).
 
-> **Status: v7.3 — PROVEN on hardware (2026-12-23).**
-> On a PeerSlop Xbox 360 (dashboard 17559, Aurora) with a Samsung
-> Galaxy A15, Aurora received its own phone-subnet lease
-> (`10.109.117.11`, separate from the plugin's own lease) and its
-> online features worked through the phone connection.
+## Use it (Flow B, the proven way)
 
-## How to use it (the proven way — "Flow B")
-
-1. Copy the plugin folder to `Hdd1:\Apps\AnyTether360\` so you have
-   `Hdd1:\Apps\AnyTether360\AnyTether360.xex`, and point a DashLaunch
-   plugin slot at it in `launch.ini` (plugin1, before xbdm):
+1. Copy the plugin to `Hdd1:\Apps\AnyTether360\AnyTether360.xex`
+   and add it to `launch.ini`:
    `plugin1 = Hdd:\Apps\AnyTether360\AnyTether360.xex`
-2. Put a file named `anytether_netstack_stage.txt` beside the `.xex`
-   containing just the letter `C`. (No file = forwarding off, the
-   plugin only proves the phone link.)
-3. Make sure **UsbdSecPatch is enabled** (USB devices won't be claimed
-   without it) and the dashboard's wired IP/DNS settings are on
-   **Automatic**.
-4. **Never load AnyTether360 and AnyWiFi360 at the same time** — one
-   network plugin at a time.
-5. Shut the console down. **Unplug Ethernet and the phone.**
-6. Boot to Aurora (offline at first is normal).
-7. **Plug the phone in and turn USB tethering ON.** Wait a few
-   minutes — Aurora should pick up an IP on the phone's subnet
-   (something like `10.x.x.x`) and come online.
+2. Put `anytether_netstack_stage.txt` beside the `.xex`, containing
+   just `C`. No file = forwarding off.
+3. Enable UsbdSecPatch. Set the dashboard wired IP/DNS to Automatic.
+4. Never load AnyTether360 and AnyWiFi360 at the same time.
+5. Shut down. Unplug Ethernet and the phone.
+6. Boot to Aurora. Offline at first is normal.
+7. Plug the phone in, turn USB tethering on, wait a few minutes.
+   Aurora should get a phone-subnet IP (`10.x.x.x`) and come online.
 
-That's it. The phone does the hard parts: Wi-Fi or mobile data, NAT,
-and the DHCP server.
+The phone does Wi-Fi/mobile data, NAT and DHCP.
 
-### Good to know
+## Notes
 
-- Nothing appears in the dashboard wireless settings — that screen
-  only knows Microsoft's official adapter. Aurora simply has network.
-- The phone NATs the console, so outbound internet works, but inbound
-  connections from your home LAN (for example FTP *to* the console
-  from a PC) won't reach it while it's on the phone subnet. That's
-  expected, not a failure.
-- Recovery if anything looks stuck: **unplug the phone, plug Ethernet
-  back in, reboot.**
-- Disable any time by creating `anytether_disable.txt` beside the
-  `.xex` and rebooting. Delete `anytether_netstack_stage.txt` to turn
-  forwarding off while keeping the phone-link proof.
+- Nothing shows in dashboard wireless settings. Aurora just has
+  network.
+- Outbound internet works. Inbound from your home LAN (e.g. FTP to
+  the console) does not reach it behind the phone NAT. Expected.
+- Recovery: unplug the phone, plug Ethernet back in, reboot.
+- Disable: create `anytether_disable.txt` beside the `.xex`, reboot.
+- Hot Ethernet-pull while running (Flow A) is unproven. Use Flow B.
 
-## The idea
+## How it works
 
-When you enable USB tethering, an Android phone presents itself to the
-host as a USB Ethernet adapter speaking **RNDIS** (Remote NDIS, a
-Microsoft protocol). Windows ships an RNDIS driver, so a PC gets
-internet over a plain USB cable with zero setup. The Xbox 360 has no
-RNDIS driver, so plugging the phone into the console does nothing.
+USB tethering phones present as a USB Ethernet adapter speaking
+RNDIS. The Xbox 360 has no RNDIS driver. This resident DashLaunch
+plugin claims the phone, runs the RNDIS handshake, takes a DHCP
+lease from the phone, then forwards frames between the phone and
+the console network stack so Aurora/games get their own lease.
 
-AnyTether360 is a resident DashLaunch plugin that teaches the console
-to speak RNDIS:
+Forwarding is off by default. A boot guard turns it off after a
+freeze instead of looping. Stage C auto-reverts after 120 s unless
+forwarding verifies.
 
-1. Claim the phone's RNDIS interfaces (control class `E0/01/03` or the
-   older Android `02/02/FF`, plus its CDC-data bulk endpoints).
-2. Run the RNDIS handshake: INITIALIZE → query the MAC address → set
-   the packet filter so data starts flowing.
-3. Take a DHCP lease from the phone, ARP for the gateway, and ping it
-   to prove the link (`CONNECTED ip ... ping 4/4` in the stage file).
-4. Forward Ethernet frames between the phone and the console's network
-   stack (kernel NIC detours, Stage C), bridging the console's own
-   DHCP so Aurora/games get a real phone-subnet lease, with NAT and
-   ARP/DHCP translation for the other cases.
+## Manager and Guide
 
-Safety is built in: forwarding is off by default, a boot guard strikes
-netstack off after a freeze instead of looping, detour installs are
-observed one by one with an in-flight blacklist, and Stage C
-auto-reverts to pass-through after 120 s unless forwarding actually
-verifies (a force-revert file exists for testing that path with
-Ethernet still plugged in).
+`AnyTether360Manager.xex` is a separate Metro-style panel
+(white + Xbox green) showing ONLINE / CONNECTING / NO PHONE and
+labelled addresses: Xbox (title) LAN or phone IP, plugin phone
+IP, and phone gateway — the title can sit on the home LAN while
+the plugin/gateway are on the phone subnet. A brief
+"status delayed" note (commands paused) is normal; STALE means
+no status advance for over 8 s. It only reads `anytether_status.txt` and writes
+`anytether_cmd.txt` (needs `anytether_ui.txt` beside the plugin);
+exiting it never breaks the phone link. Guide → Media row panel:
+in progress, flag-gated, off by default. There is no Guide
+extension API, so it repurposes a stock Media row.
 
-## Target setup
+## Build
 
-- Xbox 360, dashboard/kernel **17559**, PeerSlop softmod (DashLaunch
-  plugins), Aurora dashboard.
-- Samsung Galaxy A15 (proven); other Android phones that tether over
-  RNDIS should follow. Phones that tether over CDC-NCM instead (for
-  example newer Pixels) would need a second driver.
-- A regular USB cable. No adapter, nothing to buy.
+- `make test` — host tests. `make sim` — simulation harness.
+- Plugin `.xex`: xsdk, from `shell/plugin/`.
+- Manager `.xex`: xsdk, from `shell/manager/`.
 
-## Building / testing
+Layout: `plugin/src/` portable core, `shell/plugin/` plugin shell,
+`shell/manager/` Manager title, `tests/`, `docs/`, `DESIGN.md`.
 
-- `make test` — portable C99 core tests (423 checks).
-- `make sim` — simulation harness (13,081 checks, 1 known-gap XFAIL).
-- The plugin `.xex` builds with xsdk from `shell/plugin/`
-  (see `shell/plugin/CMakeLists.txt`).
+## Licence
 
-Layout: `plugin/src/` portable core (RNDIS, DHCP/ARP/ICMP, MAC
-translation, NAT identity layer, netstack decisions), `shell/plugin/`
-Xbox plugin shell, `tests/` host tests + simulation, `docs/` protocol
-notes, `DESIGN.md` design record.
-
-## Roadmap
-
-- [x] RNDIS core + plugin shell, host-tested
-- [x] First console test: phone claimed, DHCP + ping 4/4 (v1)
-- [x] Netstack forwarding: **Aurora online via phone, Flow B (v7.3)**
-- [x] Publish the code here
-- [ ] Hot Ethernet-pull while running ("Flow A") — still unproven;
-      boot with Ethernet out, then plug the phone (Flow B above)
-- [ ] Ethernet-replug FTP recovery without a reboot — unproven
-- [ ] Guide-button status UI, more phones, speed work
-
-## Credits and licence
-
-Clean-room RNDIS implementation from protocol facts and the behaviour
-of Linux's `rndis_host` driver. The network-stack approach is informed
-by studying NetUsb360 / CUsbEnet (facts only, no code copied).
-USB infrastructure adapted from
-[AnyWiFi360](https://github.com/omar512876/AnyWiFi360), the sister
-project that drives a generic MT7601U USB Wi-Fi adapter.
-
-GPL-3.0-or-later, like AnyWiFi360. Developed with AI assistance,
-reviewed and hardware-tested by the author — see `AI-DISCLOSURE.md`.
+GPL-3.0-or-later. Clean-room RNDIS from protocol facts and Linux
+`rndis_host` behaviour; netstack approach informed by NetUsb360 /
+CUsbEnet (facts only, no code copied); USB infrastructure adapted
+from [AnyWiFi360](https://github.com/omar512876/AnyWiFi360).
+Developed with AI assistance, hardware-tested by the author —
+see `AI-DISCLOSURE.md`.

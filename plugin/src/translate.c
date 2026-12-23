@@ -212,14 +212,45 @@ static int validate(uint8_t *frame, uint32_t len, int outbound,
     }
 }
 
+/* Word-wise ones-complement accumulation (BE32 == its BE16
+ * halves mod 65535): identical result to the byte-pair loop,
+ * still a full recompute. See nat.c csum_add. */
+static uint32_t be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
 static uint32_t csum_add(uint32_t sum, const uint8_t *p, uint32_t len)
 {
-    uint32_t i;
-    for (i = 0; i + 1 < len; i += 2)
-        sum += be16(p + i);
-    if (len & 1)
-        sum += (uint32_t)p[len - 1] << 8;
-    return sum;
+    uint64_t acc = sum;
+    if (len >= 2 && ((uintptr_t)p & 3u) == 2u) {
+        acc += be16(p);
+        p += 2;
+        len -= 2;
+    }
+    if (((uintptr_t)p & 1u) == 0u) {
+        while (len >= 8) {
+            acc += be32(p);
+            acc += be32(p + 4);
+            p += 8;
+            len -= 8;
+        }
+        if (len >= 4) {
+            acc += be32(p);
+            p += 4;
+            len -= 4;
+        }
+    }
+    while (len >= 2) {
+        acc += be16(p);
+        p += 2;
+        len -= 2;
+    }
+    if (len)
+        acc += (uint32_t)p[0] << 8;
+    while (acc >> 32)
+        acc = (acc & 0xffffffffu) + (uint32_t)(acc >> 32);
+    return (uint32_t)acc;
 }
 
 /* Recompute the UDP checksum after a DHCP field changed. A zero

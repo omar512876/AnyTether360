@@ -201,7 +201,13 @@ uint32_t rndis_wrap_packet(uint8_t *buf, uint32_t cap, const uint8_t *eth,
 		return 0;
 	uint32_t total = RNDIS_PACKET_HEADER_BYTES + eth_len;
 	uint32_t padded = total;
-	if (pad_multiple > 1 && (total % pad_multiple) == 0)
+	/* Power-of-two pad (512 on the wire path) via mask: the
+	 * modulo compiles to a divwu per frame on PPC. Exact for
+	 * every pad_multiple; non-powers keep the modulo. */
+	if (pad_multiple > 1 &&
+	    ((pad_multiple & (pad_multiple - 1)) == 0 ?
+		     (total & (pad_multiple - 1)) == 0 :
+		     (total % pad_multiple) == 0))
 		padded = total + 1; /* avoid a zero-length packet */
 	if (cap < padded)
 		return 0;
