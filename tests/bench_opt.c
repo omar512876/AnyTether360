@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 host bench for the portable core hot paths.
+// Tether360 host bench for the portable core hot paths.
 // NOT part of `make test` (check counts unchanged); run manually:
 //   cc -std=c99 -Wall -Wextra -Werror -O2 -o /tmp/bench_opt
 //     tests/bench_opt.c plugin/src/rndis.c plugin/src/eth.c
@@ -43,7 +43,7 @@ static uint64_t now_ns(void)
 	       (double)(iters) * 1e9 / (double)best); \
 } while (0)
 
-#define TITLE_IP 0xC0A80132u
+#define TITLE_IP 0xC0A801D5u
 #define ROUTER_IP 0xC0A80101u
 #define PHONE_IP 0x0AB179F5u
 #define PHONE_GW 0x0AB179B4u

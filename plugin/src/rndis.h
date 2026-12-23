@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 portable RNDIS core (clean-room from the RNDIS protocol
+// Tether360 portable RNDIS core (clean-room from the RNDIS protocol
 // facts and the observable behaviour of Linux rndis_host; no code copied
 // from NetUsb360/CUsbEnet or Linux). Plain C99, no allocation, no libc
 // beyond <string.h>/<stdint.h> so host tests and the Xbox plugin share it.

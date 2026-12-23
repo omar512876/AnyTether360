@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 Guide row spike: pure logic (see guide.h).
+// Tether360 Guide row spike: pure logic (see guide.h).
 // No allocation, no floating point, no I/O, no printf.
 #include "guide.h"
 #include <stddef.h>

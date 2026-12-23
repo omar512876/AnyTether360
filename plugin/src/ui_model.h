@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 v8 interface model: pure state -> screen mapping
+// Tether360 v8 interface model: pure state -> screen mapping
 // for the approved Metro panel (white + Xbox green #76BC21,
 // light grey rows, thin lowercase titles, flat tiles).
 //
@@ -65,7 +65,7 @@ typedef enum {
  * be NULL (no status file yet); stale means a snapshot exists
  * but its seq stopped advancing (plugin dead/not publishing). */
 typedef struct {
-	char title[24];        /* "anytether360" */
+	char title[24];        /* "tether360" */
 	char state_word[20];   /* ONLINE / CONNECTING / NO PHONE / ... */
 	bool state_is_error;
 	char wizard[128];      /* plain-English next step */
@@ -75,10 +75,10 @@ typedef struct {
 	 * on the home LAN while plugin+gateway are on the
 	 * phone subnet, and one unlabelled "xbox/gateway"
 	 * pair read as one subnet. */
-	char phone_line2[64];  /* "xbox LAN 192.168.1.50" /
-				  "xbox phone 10.20.30.11" */
-	char phone_line3[64];  /* "plugin 10.20.30.113" */
-	char phone_line4[64];  /* "phone gw 10.20.30.223" */
+	char phone_line2[64];  /* "xbox LAN 192.168.1.213" /
+				  "xbox phone 10.109.117.11" */
+	char phone_line3[64];  /* "plugin 10.109.117.113" */
+	char phone_line4[64];  /* "phone gw 10.109.117.223" */
 	/* Download tile. */
 	char download_value[24]; /* "12.4 Mb/s" */
 	char download_sub[40];   /* "1.5 GB this session" */

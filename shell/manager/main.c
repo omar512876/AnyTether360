@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 Manager v8.2: the approved Metro panel as a
+// Tether360 Manager v8.2: the approved Metro panel as a
 // standalone title (research route (c); also the future Guide
 // panel's Details target). White + Xbox green #76BC21, light
 // grey rows, lowercase titles, flat tiles: green phone tile,
@@ -39,7 +39,7 @@
 #include "../../plugin/src/status.h"
 #include "../../plugin/src/ui_model.h"
 
-#define MANAGER_VERSION "AnyTether360 Manager v8.2"
+#define MANAGER_VERSION "Tether360 Manager v8.2"
 
 /* Candidate locations, plugin home first (mirrors the plugin
  * shim's search dirs, then game:\ beside this .xex). */

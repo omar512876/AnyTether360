@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 resident DashLaunch plugin: phone USB tethering
+// Tether360 resident DashLaunch plugin: phone USB tethering
 // (RNDIS) for the PeerSlop Xbox 360 (kernel 17559). The phone is
 // the network (DHCP server + NAT gateway); this plugin speaks
 // RNDIS + DHCP/ARP/ICMP and forwards frames to the console stack.
@@ -11,7 +11,7 @@
 // Forwarding is default OFF (stage file, docs/flags.md), stage C
 // auto-reverts unless forwarding verifies, and a boot guard
 // disables netstack after unclean boots. Never load AnyWiFi360
-// and AnyTether360 together.
+// and Tether360 together.
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -25,7 +25,7 @@
 #include "../../plugin/src/ui_model.h"
 #include "../../plugin/src/guide.h"
 
-#define AT_VERSION "AnyTether360 v8.2"
+#define AT_VERSION "Tether360 v8.2"
 #define AT_VERSION_SHORT "v8.2"
 
 static uint32_t g_ms;
@@ -3685,12 +3685,12 @@ static void ui_poll(void)
 	/* Toast transitions: ONLINE, and disconnect from ONLINE. */
 	if (ui_have_prev_state && snap.state != ui_prev_state) {
 		if (snap.state == AT_STATUS_ONLINE)
-			ui_toast("AnyTether360: online through your phone");
+			ui_toast("Tether360: online through your phone");
 		else if (snap.reason ==
 			 AT_STATUS_REASON_FORWARDING_REVERTED)
-			ui_toast("AnyTether360: forwarding stopped, open Manager to retry");
+			ui_toast("Tether360: forwarding stopped, open Manager to retry");
 		else if (ui_prev_state == AT_STATUS_ONLINE)
-			ui_toast("AnyTether360: phone disconnected");
+			ui_toast("Tether360: phone disconnected");
 	}
 	ui_prev_state = snap.state;
 	ui_have_prev_state = true;

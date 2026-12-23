@@ -1,4 +1,4 @@
-# AnyTether360 host build for the portable core (plain C99).
+# Tether360 host build for the portable core (plain C99).
 CC ?= cc
 CFLAGS ?= -std=c99 -Wall -Wextra -Werror -O2
 CORE_SRC := plugin/src/rndis.c plugin/src/eth.c plugin/src/translate.c plugin/src/netstack_core.c plugin/src/nat.c

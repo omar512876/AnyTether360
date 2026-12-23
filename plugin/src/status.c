@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 status API implementation. See status.h.
+// Tether360 status API implementation. See status.h.
 // Integer math only (no FP/VMX in the plugin xex), no
 // allocation, no libc beyond the headers in status.h: string
 // handling is done by hand so the same file links into the
@@ -291,7 +291,7 @@ const char *at_status_reason_label(AtStatusReason reason)
 	case AT_STATUS_REASON_SAFE_MODE:
 		return "Safe mode - delete anytether_guard.txt and reboot";
 	case AT_STATUS_REASON_PLUGIN_DISABLED:
-		return "AnyTether360 is disabled";
+		return "Tether360 is disabled";
 	case AT_STATUS_REASON_FORWARDING_REVERTED:
 		return "Forwarding stopped (not verified) - press reconnect to retry";
 	case AT_STATUS_REASON_FORWARDING_DISABLED:

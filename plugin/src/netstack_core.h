@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 netstack pure logic: stage/strikes/marker/detour-state
+// Tether360 netstack pure logic: stage/strikes/marker/detour-state
 // parsing, stage gates, mirror worthiness, auto-revert timing and
 // verified-inbound relevance. Ported from AnyWiFi360 v53-v73 pure
 // helpers (Omar's own GPL project) so the exact decisions the shell
@@ -96,7 +96,7 @@ extern const uint8_t at_ns_stagea_order[AT_NS_DETOUR_COUNT];
 
 /* Stage gates. A/B are pass-through forever (B adds the mirror
  * window); only C activates/claims/forwards. There is no legacy
- * stage-0 activation in AnyTether360. */
+ * stage-0 activation in Tether360. */
 bool at_ns_stage_passthrough(uint32_t stage);
 bool at_ns_stagec_ready(uint32_t stage, bool link_ready,
 			uint32_t stagea_state, bool active, bool failed);

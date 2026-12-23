@@ -1,6 +1,14 @@
 # Flag files
 
 All flags live beside `AnyTether360.xex` and are off by default.
+
+Renamed from AnyTether360 to Tether360 (2026-12-23). On-console
+names are intentionally unchanged for compatibility with the
+deployed v8.2 build and restore snapshot: install folder
+`Apps\AnyTether360\`, `AnyTether360.xex`, `AnyTether360.log`,
+and every `anytether_*.txt` flag/status/cmd/guard file below.
+New Manager builds produce `Tether360Manager.xex`; an existing
+`AnyTether360Manager.xex` keeps working.
 Deleting a flag and rebooting returns to the previous behaviour.
 
 | File | Effect |
@@ -15,5 +23,5 @@ Deleting a flag and rebooting returns to the previous behaviour.
 
 Safety invariants, all versions: forwarding off by default;
 essential hooks only in stage C; boot guard disables netstack
-after unclean boots; never load AnyWiFi360 and AnyTether360
+after unclean boots; never load AnyWiFi360 and Tether360
 together; UsbdSecPatch on.

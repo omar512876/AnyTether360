@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 host tests: known-answer RNDIS byte vectors (these catch
+// Tether360 host tests: known-answer RNDIS byte vectors (these catch
 // big-endian mistakes before the console does), descriptor fixtures,
 // DHCP/ARP/ICMP round-trips, hostile-input bounds checks, and v2
 // netstack pure logic (SA/DA translation, stage/mirror/revert gates).
@@ -845,7 +845,7 @@ static void nat_test_cfg(AtNatState *st)
 {
 	AtNatConfig cfg;
 	memset(&cfg, 0, sizeof cfg);
-	cfg.title_ip = 0xC0A80132u; /* 192.168.1.50 */
+	cfg.title_ip = 0xC0A801D5u; /* 192.168.1.213 */
 	cfg.title_mask = 0xFFFFFF00u;
 	cfg.title_gw = 0xC0A80101u;
 	cfg.title_dns = 0xC0A80101u;
@@ -906,7 +906,7 @@ static void test_nat_v6(void)
 	nat_test_cfg(&st);
 	/* TCP SYN title -> internet: NAT forward, src rewritten */
 	n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-			0xC0A80132u, 0x08080808u, 6, 12345, 443, 20);
+			0xC0A801D5u, 0x08080808u, 6, 12345, 443, 20);
 	CHECK(at_nat_outbound(&st, frame, n, true, 1000, reply,
 			      sizeof reply, &rlen) == AT_NAT_TX_FORWARD);
 	CHECK(frame[26]==10 && frame[27]==177 && frame[28]==121 &&
@@ -922,7 +922,7 @@ static void test_nat_v6(void)
 			0x08080808u, 0x0AB179F5u, 6, 443, 12345, 20);
 	CHECK(at_nat_inbound(&st, frame, n, 2000) == AT_NAT_RX_DELIVER);
 	CHECK(frame[30]==192 && frame[31]==168 && frame[32]==1 &&
-	      frame[33]==50);
+	      frame[33]==213);
 	CHECK(memcmp(frame, st.cfg.title_mac, 6) == 0);
 	CHECK(memcmp(frame + 6, st.cfg.own_mac, 6) == 0); /* R7 SA own */
 	CHECK(ip_csum_ok(frame));
@@ -933,13 +933,13 @@ static void test_nat_v6(void)
 	CHECK(st.rx_no_mapping >= 1);
 	/* LAN FTP reply: local only, never phone */
 	n = mk_ip_frame(frame, pc_mac, st.cfg.title_mac,
-			0xC0A80132u, 0xC0A80164u, 6, 21, 50000, 100);
+			0xC0A801D5u, 0xC0A80164u, 6, 21, 50000, 100);
 	CHECK(at_nat_outbound(&st, frame, n, false, 3000, reply,
 			      sizeof reply, &rlen) == AT_NAT_TX_LOCAL_ONLY);
 	CHECK(st.tx_lan_local == 1);
 	/* DNS to router: redirected to phone DNS, reply src restored */
 	n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-			0xC0A80132u, 0xC0A80101u, 17, 53000, 53, 20);
+			0xC0A801D5u, 0xC0A80101u, 17, 53000, 53, 20);
 	CHECK(at_nat_outbound(&st, frame, n, true, 4000, reply,
 			      sizeof reply, &rlen) == AT_NAT_TX_FORWARD);
 	CHECK(frame[30]==10 && frame[33]==180);
@@ -947,7 +947,7 @@ static void test_nat_v6(void)
 			0x0AB179B4u, 0x0AB179F5u, 17, 53, 53000, 40);
 	CHECK(at_nat_inbound(&st, frame, n, 5000) == AT_NAT_RX_DELIVER);
 	CHECK(frame[26]==192 && frame[29]==1); /* src back to router */
-	CHECK(frame[33]==50);
+	CHECK(frame[33]==213);
 	/* ARP who-has gateway: proxy only wired-down */
 	{
 		uint8_t arp[42];
@@ -957,7 +957,7 @@ static void test_nat_v6(void)
 		arp[12]=0x08; arp[13]=0x06; arp[15]=1; arp[16]=0x08;
 		arp[18]=6; arp[19]=4; arp[21]=1;
 		memcpy(arp + 22, st.cfg.title_mac, 6);
-		arp[28]=192; arp[29]=168; arp[30]=1; arp[31]=50;
+		arp[28]=192; arp[29]=168; arp[30]=1; arp[31]=213;
 		arp[38]=192; arp[39]=168; arp[40]=1; arp[41]=1;
 		CHECK(at_nat_outbound(&st, arp, 42, false, 6000, reply,
 				      sizeof reply, &rlen) ==
@@ -987,7 +987,7 @@ static void test_nat_v6(void)
 	/* renew from known title IP: local identity answer */
 	n = eth_build_dhcp(frame, sizeof frame, st.cfg.title_mac,
 			   0x12345678u, 1, 0, 0);
-	frame[26]=192; frame[27]=168; frame[28]=1; frame[29]=50;
+	frame[26]=192; frame[27]=168; frame[28]=1; frame[29]=213;
 	CHECK(at_nat_outbound(&st, frame, n, true, 7000, reply,
 			      sizeof reply, &rlen) ==
 	      AT_NAT_TX_REPLY_TO_TITLE);
@@ -996,13 +996,13 @@ static void test_nat_v6(void)
 		CHECK(eth_parse_dhcp_reply(reply, rlen, st.cfg.title_mac,
 					   0x12345678u, &r));
 		CHECK(r.msgtype == 2);
-		CHECK(r.yiaddr == 0xC0A80132u);
+		CHECK(r.yiaddr == 0xC0A801D5u);
 		CHECK(r.gateway == 0xC0A80101u);
 		CHECK(r.dns == 0xC0A80101u);
 	}
 	/* ICMP echo NAT + reply */
 	n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-			0xC0A80132u, 0x08080404u, 1, 0x1111, 0, 16);
+			0xC0A801D5u, 0x08080404u, 1, 0x1111, 0, 16);
 	frame[34]=8; frame[35]=0; /* echo request, id at +38 */
 	frame[38]=0x11; frame[39]=0x11;
 	CHECK(at_nat_outbound(&st, frame, n, true, 8000, reply,
@@ -1011,15 +1011,15 @@ static void test_nat_v6(void)
 			0x08080404u, 0x0AB179F5u, 1, 0, 0, 16);
 	frame[38]=0x11; frame[39]=0x11;
 	CHECK(at_nat_inbound(&st, frame, n, 9000) == AT_NAT_RX_DELIVER);
-	CHECK(frame[33]==50);
+	CHECK(frame[33]==213);
 	/* fragment dropped, broadcast local, other-src local */
 	n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-			0xC0A80132u, 0x08080808u, 6, 1111, 80, 20);
+			0xC0A801D5u, 0x08080808u, 6, 1111, 80, 20);
 	frame[20] |= 0x20; /* MF first fragment: v7 forwards + maps */
 	CHECK(at_nat_outbound(&st, frame, n, true, 10000, reply,
 			      sizeof reply, &rlen) == AT_NAT_TX_FORWARD);
 	n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-			0xC0A80132u, 0xFFFFFFFFu, 17, 137, 137, 10);
+			0xC0A801D5u, 0xFFFFFFFFu, 17, 137, 137, 10);
 	CHECK(at_nat_outbound(&st, frame, n, true, 10000, reply,
 			      sizeof reply, &rlen) == AT_NAT_TX_LOCAL_ONLY);
 	/* learn title IP from scratch */
@@ -1029,11 +1029,11 @@ static void test_nat_v6(void)
 		st2.cfg.title_ip = 0; st2.cfg.title_gw = 0;
 		st2.cfg.title_dns = 0;
 		n = mk_ip_frame(frame, router_mac, st2.cfg.title_mac,
-				0xC0A80132u, 0x08080808u, 6, 2222, 80, 20);
+				0xC0A801D5u, 0x08080808u, 6, 2222, 80, 20);
 		CHECK(at_nat_outbound(&st2, frame, n, true, 1000, reply,
 				      sizeof reply, &rlen) ==
 		      AT_NAT_TX_FORWARD);
-		CHECK(st2.cfg.title_ip == 0xC0A80132u);
+		CHECK(st2.cfg.title_ip == 0xC0A801D5u);
 		CHECK(st2.cfg.title_gw == 0xC0A80101u);
 	}
 	/* mapping expiry */
@@ -1043,7 +1043,7 @@ static void test_nat_v6(void)
 	{
 		AtFrameInfo fi;
 		n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-				0xC0A80132u, 0xC0A80101u, 17, 53000, 53, 20);
+				0xC0A801D5u, 0xC0A80101u, 17, 53000, 53, 20);
 		CHECK(at_frame_classify(frame, n, &fi));
 		CHECK(fi.is_dns && fi.dst_port == 53 && fi.ip_proto == 17);
 	}
@@ -1112,16 +1112,16 @@ static void test_nat_v7(void)
 	nat_test_cfg(&st);
 	st.cfg.title_ip = 0; st.cfg.title_gw = 0; st.cfg.title_dns = 0;
 	n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-			0xC0A80132u, 0xC0A80164u, 6, 21, 50000, 10);
+			0xC0A801D5u, 0xC0A80164u, 6, 21, 50000, 10);
 	CHECK(at_nat_outbound(&st, frame, n, false, 1000, reply,
 			      sizeof reply, &rlen) ==
 	      AT_NAT_TX_LOCAL_ONLY);
-	CHECK(st.cfg.title_ip == 0xC0A80132u);
+	CHECK(st.cfg.title_ip == 0xC0A801D5u);
 	CHECK(st.cfg.title_gw == 0xC0A80101u && st.cfg.title_gw_assumed);
 	CHECK(st.cfg.title_dns == 0xC0A80101u && st.cfg.title_dns_assumed);
 	/* DNS to assumed gw redirected */
 	n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-			0xC0A80132u, 0xC0A80101u, 17, 53001, 53, 20);
+			0xC0A801D5u, 0xC0A80101u, 17, 53001, 53, 20);
 	CHECK(at_nat_outbound(&st, frame, n, true, 2000, reply,
 			      sizeof reply, &rlen) == AT_NAT_TX_FORWARD);
 	CHECK(st.tx_dns_redirected == 1);
@@ -1129,7 +1129,7 @@ static void test_nat_v7(void)
 	/* MSS clamp on SYN */
 	nat_test_cfg(&st);
 	n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-			0xC0A80132u, 0x08080808u, 6, 12346, 443, 20);
+			0xC0A801D5u, 0x08080808u, 6, 12346, 443, 20);
 	frame[34+12] = 0x60; /* TCP hdr len 24 */
 	frame[34+13] = 0x02; /* SYN */
 	frame[34+20] = 2; frame[34+21] = 4;
@@ -1140,23 +1140,23 @@ static void test_nat_v7(void)
 	CHECK(frame[34+22] == 0x05 && frame[34+23] == 0x50); /* 1360 */
 	/* generic proto NAT + reply */
 	n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-			0xC0A80132u, 0x08080808u, 47, 0, 0, 20);
+			0xC0A801D5u, 0x08080808u, 47, 0, 0, 20);
 	CHECK(at_nat_outbound(&st, frame, n, true, 2000, reply,
 			      sizeof reply, &rlen) == AT_NAT_TX_FORWARD);
 	CHECK(st.tx_generic_proto == 1);
 	n = mk_ip_frame(frame, st.cfg.own_mac, st.cfg.gw_mac,
 			0x08080808u, 0x0AB179F5u, 47, 0, 0, 20);
 	CHECK(at_nat_inbound(&st, frame, n, 3000) == AT_NAT_RX_DELIVER);
-	CHECK(frame[33]==50);
+	CHECK(frame[33]==213);
 	/* non-first fragment forwarded via mapping ip_id */
 	nat_test_cfg(&st);
 	n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-			0xC0A80132u, 0x08080808u, 17, 40000, 123, 100);
+			0xC0A801D5u, 0x08080808u, 17, 40000, 123, 100);
 	frame[18]=0x12; frame[19]=0x34; frame[20]=0x20; /* MF */
 	CHECK(at_nat_outbound(&st, frame, n, true, 1000, reply,
 			      sizeof reply, &rlen) == AT_NAT_TX_FORWARD);
 	n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-			0xC0A80132u, 0x08080808u, 17, 0, 0, 100);
+			0xC0A801D5u, 0x08080808u, 17, 0, 0, 100);
 	frame[18]=0x12; frame[19]=0x34;
 	frame[20]=0x00; frame[21]=0xB9; /* offset 185*8 */
 	CHECK(at_nat_outbound(&st, frame, n, true, 1100, reply,
@@ -1165,7 +1165,7 @@ static void test_nat_v7(void)
 	/* ICMP dest-unreach reverse NAT */
 	nat_test_cfg(&st);
 	n = mk_ip_frame(frame, router_mac, st.cfg.title_mac,
-			0xC0A80132u, 0x08080808u, 17, 40001, 53, 20);
+			0xC0A801D5u, 0x08080808u, 17, 40001, 53, 20);
 	CHECK(at_nat_outbound(&st, frame, n, true, 1000, reply,
 			      sizeof reply, &rlen) == AT_NAT_TX_FORWARD);
 	{
@@ -1181,8 +1181,8 @@ static void test_nat_v7(void)
 		CHECK(at_nat_inbound(&st, frame, n, 2000) ==
 		      AT_NAT_RX_DELIVER);
 		CHECK(st.rx_icmp_error_delivered == 1);
-		CHECK(frame[33]==50); /* outer dst title */
-		CHECK(frame[42+12]==192 && frame[42+15]==50);
+		CHECK(frame[33]==213); /* outer dst title */
+		CHECK(frame[42+12]==192 && frame[42+15]==213);
 	}
 	/* ARP bridge: title phone-subnet ARP forwarded, reply delivered */
 	nat_test_cfg(&st);
@@ -1253,20 +1253,20 @@ int main(void)
 		static const uint8_t rmac[6] =
 			{0xAA,0xBB,0xCC,0xDD,0xEE,0x01};
 		nat_test_cfg(&st);
-		nn = mk_ip_frame(fr, rmac, st.cfg.title_mac, 0xC0A80132u,
+		nn = mk_ip_frame(fr, rmac, st.cfg.title_mac, 0xC0A801D5u,
 				 0x08080808u, 17, 40001, 53, 20);
 		/* DNS-shaped dst port but public dst: plain NAT */
 		CHECK(at_nat_outbound(&st, fr, nn, true, 1000, rep,
 				      sizeof rep, &rl) ==
 		      AT_NAT_TX_FORWARD);
-		nn = mk_ip_frame(fr, rmac, st.cfg.title_mac, 0xC0A80132u,
+		nn = mk_ip_frame(fr, rmac, st.cfg.title_mac, 0xC0A801D5u,
 				 0x01010101u, 17, 40002, 123, 20);
 		CHECK(at_nat_outbound(&st, fr, nn, true, 1000, rep,
 				      sizeof rep, &rl) ==
 		      AT_NAT_TX_FORWARD);
 		CHECK(at_nat_mapping_count(&st) == 2);
 		/* repeat second flow twice: cache hit, still 2 maps */
-		nn = mk_ip_frame(fr, rmac, st.cfg.title_mac, 0xC0A80132u,
+		nn = mk_ip_frame(fr, rmac, st.cfg.title_mac, 0xC0A801D5u,
 				 0x01010101u, 17, 40002, 123, 20);
 		CHECK(at_nat_outbound(&st, fr, nn, true, 2000, rep,
 				      sizeof rep, &rl) ==
@@ -1290,7 +1290,7 @@ int main(void)
 		at_nat_set_phone(&st, 0x0AB179F5u, 0x0AB179B4u,
 				 0x0AB179B4u, 0xFFFFFF00u,
 				 st.cfg.own_mac, st.cfg.gw_mac, true);
-		nn = mk_ip_frame(fr, rmac, st.cfg.title_mac, 0xC0A80132u,
+		nn = mk_ip_frame(fr, rmac, st.cfg.title_mac, 0xC0A801D5u,
 				 0x01010101u, 17, 40002, 123, 20);
 		CHECK(at_nat_outbound(&st, fr, nn, true, 400000, rep,
 				      sizeof rep, &rl) ==
@@ -1372,8 +1372,8 @@ int main(void)
 	CHECK(at_ns_log_ring_drop("abcdef", 6, 3) == 6);
 	CHECK(at_ns_log_ring_drop(NULL, 6, 3) == 0);
 	/* v8.2 ethernet-in replay (hardware log): title on
-	 * LAN 192.168.1.50, plugin phone 10.20.30.113,
-	 * phone gw 10.20.30.223, wired_down=false. 21 ARP
+	 * LAN 192.168.1.213, plugin phone 10.109.117.113,
+	 * phone gw 10.109.117.223, wired_down=false. 21 ARP
 	 * who-has LAN peer .116 + 17 multicast frames must
 	 * all drain LOCAL_ONLY (sent=0 is correct, not a
 	 * stall), with tx_arp_lan_local counting the ARP. */
@@ -1385,14 +1385,14 @@ int main(void)
 		static const uint8_t mcast_mac[6] =
 			{0x01,0x00,0x5E,0x00,0x00,0xFB};
 		nat_test_cfg(&st);
-		st.cfg.phone_ip = 0x0A141E71u; /* 10.20.30.113 */
-		st.cfg.phone_gw = 0x0A141EDFu; /* 10.20.30.223 */
-		st.cfg.phone_dns = 0x0A141EDFu;
+		st.cfg.phone_ip = 0x0A6D7571u; /* 10.109.117.113 */
+		st.cfg.phone_gw = 0x0A6D75DFu; /* 10.109.117.223 */
+		st.cfg.phone_dns = 0x0A6D75DFu;
 		memset(&acct, 0, sizeof acct);
 		for (i = 0; i < 21; i++) {
 			n = eth_build_arp_request(
 				frame, sizeof frame, st.cfg.title_mac,
-				0xC0A80132u, 0xC0A80174u); /* .116 */
+				0xC0A801D5u, 0xC0A80174u); /* .116 */
 			CHECK(n > 0);
 			at_tx_acct_enqueue(&acct);
 			{
@@ -1410,7 +1410,7 @@ int main(void)
 		for (i = 0; i < 17; i++) {
 			n = mk_ip_frame(frame, mcast_mac,
 					st.cfg.title_mac,
-					0xC0A80132u, 0xE00000FBu,
+					0xC0A801D5u, 0xE00000FBu,
 					17, 5353, 5353, 20);
 			at_tx_acct_enqueue(&acct);
 			{
@@ -1440,7 +1440,7 @@ int main(void)
 		 * (Flow B guard), repeat >=500 ms opens proxy. */
 		n = eth_build_arp_request(frame, sizeof frame,
 					  st.cfg.title_mac,
-					  0xC0A80132u, 0xC0A80101u);
+					  0xC0A801D5u, 0xC0A80101u);
 		CHECK(at_nat_outbound(&st, frame, n, false, 10000,
 				      reply, sizeof reply, &rlen) ==
 		      AT_NAT_TX_LOCAL_ONLY);
@@ -1448,7 +1448,7 @@ int main(void)
 		CHECK(st.tx_arp_proxy_suppressed >= 1);
 		n = eth_build_arp_request(frame, sizeof frame,
 					  st.cfg.title_mac,
-					  0xC0A80132u, 0xC0A80101u);
+					  0xC0A801D5u, 0xC0A80101u);
 		CHECK(at_nat_outbound(&st, frame, n, false, 10600,
 				      reply, sizeof reply, &rlen) ==
 		      AT_NAT_TX_REPLY_TO_TITLE);

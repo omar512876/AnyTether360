@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 portable Ethernet/IP helpers: DHCP client, ARP, ICMP
+// Tether360 portable Ethernet/IP helpers: DHCP client, ARP, ICMP
 // echo. Adapted from AnyWiFi360's proven in-plugin DHCP/ARP/ping logic
 // (Omar's own GPL project), rewritten as host-testable C99. All IPv4
 // addresses are host-order uint32 (192.168.42.1 == 0xC0A82A01); wire

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 MAC identity translation (see translate.c header for
+// Tether360 MAC identity translation (see translate.c header for
 // provenance and scope). Portable C99, host-tested, shared with the
 // Xbox plugin shell.
 #ifndef ANYTETHER_TRANSLATE_H

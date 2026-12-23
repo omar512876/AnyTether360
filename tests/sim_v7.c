@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 v7 SIMULATION harness (host-only, separate from test_core.c).
+// Tether360 v7 SIMULATION harness (host-only, separate from test_core.c).
 //
 // Models three actors around the portable NAT core (nat.c):
-//   TITLE  : Aurora/XNet stack, identity 192.168.1.50/24, gw+DNS
+//   TITLE  : Aurora/XNet stack, identity 192.168.1.213/24, gw+DNS
 //            192.168.1.1, MAC 00:11:22:33:44:55 (test_core vectors).
 //   ROUTER : 192.168.1.1 AA:BB:CC:DD:EE:01; LAN PC 192.168.1.100
 //            AA:BB:CC:DD:EE:02 (FTP peer).
@@ -38,7 +38,7 @@ static int checks, failures, xchecks, xfails, xpasses;
 	printf("XFAIL %s\n", name); } } while (0)
 
 /* ---- fixed vectors (same identities as tests/test_core.c) ---- */
-#define TITLE_IP  0xC0A80132u /* 192.168.1.50 */
+#define TITLE_IP  0xC0A801D5u /* 192.168.1.213 */
 #define ROUTER_IP 0xC0A80101u /* 192.168.1.1   */
 #define PC_IP     0xC0A80164u /* 192.168.1.100 */
 #define PHONE_IP  0x0AB179F5u /* 10.177.121.245 */
@@ -322,7 +322,7 @@ static void s4_dhcp_lifecycle(void)
 	CHECK(st.rx_nat_delivered==0); /* OFFER never verified */
 	/* Hot-pull renew: src=title_ip unicast -> local identity ACK */
 	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x12345679u,3,TITLE_IP,ROUTER_IP);
-	f[26]=192;f[27]=168;f[28]=1;f[29]=50;  /* src title */
+	f[26]=192;f[27]=168;f[28]=1;f[29]=213;  /* src title */
 	f[30]=192;f[31]=168;f[32]=1;f[33]=1;    /* dst router */
 	{ uint16_t c=eth_ip_checksum(f+14,20); f[24]=0;f[25]=0;
 	  c=eth_ip_checksum(f+14,20); f[24]=(uint8_t)(c>>8); f[25]=(uint8_t)c; }
@@ -337,7 +337,7 @@ static void s4_dhcp_lifecycle(void)
 	CHECK(ip_csum_ok(rep) && l4_csum_ok(rep));
 	/* RELEASE(7)/DECLINE(4): desired NO answer (v6 offers!). */
 	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x1234567Au,1,0,0);
-	f[26]=192;f[27]=168;f[28]=1;f[29]=50;
+	f[26]=192;f[27]=168;f[28]=1;f[29]=213;
 	{ uint32_t i; for (i=0;i+2<n;i++) if (f[i]==53&&f[i+1]==1) f[i+2]=7; }
 	CHECK(at_nat_outbound(&st,f,n,true,3000,rep,sizeof rep,&rlen)
 	       == AT_NAT_TX_FORWARD); /* v7.1 RELEASE forwarded, lease cleared */
@@ -805,7 +805,7 @@ static void s14_fuzz(void)
 		g[12]=0x08; g[14]=0x46;
 		g[16]=(uint8_t)(total>>8); g[17]=(uint8_t)total;
 		g[22]=64; g[23]=6;
-		g[26]=192;g[27]=168;g[28]=1;g[29]=50;
+		g[26]=192;g[27]=168;g[28]=1;g[29]=213;
 		g[30]=1;g[31]=1;g[32]=1;g[33]=1;
 		g[34]=0x07;g[35]=0x04;g[36]=0;g[37]=0; /* NOP options */
 		g[38]=0x30;g[39]=0x39;g[40]=0x01;g[41]=0xBB; /* 12345->443 */
@@ -921,7 +921,7 @@ static void s16_wave2(void)
 	/* INFORM not forwarded */
 	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x11112224u,1,0,0);
 	{ uint32_t k; for(k=0;k+2<n;k++) if(f[k]==53&&f[k+1]==1) f[k+2]=8; }
-	f[26]=192;f[27]=168;f[28]=1;f[29]=50;
+	f[26]=192;f[27]=168;f[28]=1;f[29]=213;
 	CHECK(at_nat_outbound(&st,f,n,true,1200,rep,sizeof rep,&rlen)==AT_NAT_TX_REPLY_TO_TITLE);
 	/* inbound DHCP auth: bad src/xid/yiaddr/op rejected, ACK sets */
 	cfg_full(&st); st.dhcp_xid_outstanding=0x2222;

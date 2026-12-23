@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 RNDIS core implementation. See rndis.h for provenance.
+// Tether360 RNDIS core implementation. See rndis.h for provenance.
 #include "rndis.h"
 #include <string.h>
 

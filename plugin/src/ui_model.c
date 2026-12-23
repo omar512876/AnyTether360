@@ -427,7 +427,7 @@ void at_ui_build_main_ex(const AtStatusSnapshot *snap,
 	if (selected >= AT_UI_MENU_COUNT)
 		selected = AT_UI_MENU_COUNT - 1;
 	out->selected = selected;
-	copy_str(out->title, sizeof out->title, "anytether360");
+	copy_str(out->title, sizeof out->title, "tether360");
 	copy_str(out->state_word, sizeof out->state_word,
 		 state_word(snap, view));
 	out->state_is_error = snap && view != AT_UI_VIEW_STALE &&

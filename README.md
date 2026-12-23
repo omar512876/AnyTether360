@@ -1,6 +1,9 @@
-<p align="center"><img src="logo.png" width="160" alt="AnyTether360 logo"></p>
+<p align="center"><img src="logo.png" width="160" alt="Tether360 logo"></p>
 
-# AnyTether360
+# Tether360
+
+Formerly AnyTether360. On-console file and folder names keep
+the old name for compatibility; see docs/flags.md.
 
 Phone USB tethering (RNDIS) as the network connection on a
 homebrew Xbox 360. Plug the phone in, turn on USB tethering,
@@ -21,12 +24,13 @@ not a speed limit.
 2. Put `anytether_netstack_stage.txt` beside it, containing `C`.
    No file = forwarding off.
 3. Enable UsbdSecPatch. Dashboard wired IP/DNS: Automatic.
-4. Never load AnyTether360 and AnyWiFi360 at the same time.
+4. Never load Tether360 and AnyWiFi360 at the same time.
 5. Shut down. Unplug Ethernet and the phone. Boot to Aurora.
 6. Plug the phone in, turn USB tethering on, wait a few minutes.
    Aurora should get a phone-subnet IP (`10.x.x.x`) and come online.
 
-Optional Manager panel: copy `AnyTether360Manager.xex` beside the
+Optional Manager panel: copy `Tether360Manager.xex` (older builds:
+`AnyTether360Manager.xex`) beside the
 plugin and put `anytether_ui.txt` beside `AnyTether360.xex`.
 Replace plugin and Manager together; the status format changes
 between versions.

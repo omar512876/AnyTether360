@@ -456,7 +456,7 @@ static void test_draw(void)
 	CHECK(draw_has_rect(cmds, n, AT_UI_GREEN));
 	CHECK(draw_has_rect(cmds, n, AT_UI_GREY_ROW));
 	CHECK(AT_UI_GREEN == 0xFF76BC21u);
-	CHECK(draw_has_text(cmds, n, "anytether360"));
+	CHECK(draw_has_text(cmds, n, "tether360"));
 	CHECK(draw_has_text(cmds, n, "ONLINE"));
 	CHECK(draw_has_text(cmds, n, "Samsung phone"));
 	CHECK(draw_has_text(cmds, n, "download"));
@@ -498,7 +498,7 @@ static void test_draw(void)
 	n = at_guide_build_draw(&p, NULL, true, NULL, cmds,
 				AT_GUIDE_DRAW_MAX);
 	CHECK(n > 5);
-	CHECK(draw_has_text(cmds, n, "anytether360"));
+	CHECK(draw_has_text(cmds, n, "tether360"));
 	/* Details page. */
 	at_guide_panel_button(&p, AT_GUIDE_BTN_Y, &s, false);
 	n = at_guide_build_draw(&p, &s, false, NULL, cmds,
