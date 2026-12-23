@@ -28,10 +28,10 @@ static AtStatusSnapshot snap_online(void)
 	s.vid = 0x04E8;
 	s.pid = 0x6864;
 	s.mac[0] = 0x02; s.mac[5] = 0x55;
-	s.plugin_ip = (10u << 24) | (109u << 16) | (117u << 8) | 24u;
-	s.title_phone_ip = (10u << 24) | (109u << 16) | (117u << 8) | 11u;
-	s.title_ip = (192u << 24) | (168u << 16) | (1u << 8) | 213u;
-	s.gateway = (10u << 24) | (109u << 16) | (117u << 8) | 1u;
+	s.plugin_ip = (10u << 24) | (20u << 16) | (30u << 8) | 24u;
+	s.title_phone_ip = (10u << 24) | (20u << 16) | (30u << 8) | 11u;
+	s.title_ip = (192u << 24) | (168u << 16) | (1u << 8) | 50u;
+	s.gateway = (10u << 24) | (20u << 16) | (30u << 8) | 1u;
 	s.dns = s.gateway;
 	s.lease_remaining_s = 3500;
 	s.ping_gw_ms = 3;
@@ -63,9 +63,9 @@ int main(void)
 	CHECK(!m.state_is_error);
 	CHECK_STR(m.wizard, "online through your phone");
 	CHECK_STR(m.phone_name, "Samsung phone");
-	CHECK_STR(m.phone_line2, "xbox phone 10.109.117.11");
-	CHECK_STR(m.phone_line3, "plugin 10.109.117.24");
-	CHECK_STR(m.phone_line4, "phone gw 10.109.117.1");
+	CHECK_STR(m.phone_line2, "xbox phone 10.20.30.11");
+	CHECK_STR(m.phone_line3, "plugin 10.20.30.24");
+	CHECK_STR(m.phone_line4, "phone gw 10.20.30.1");
 	CHECK_STR(m.download_value, "12.4 Mb/s");
 	CHECK_HAS(m.download_sub, "download - ");
 	CHECK_HAS(m.download_sub, "this session");
@@ -104,9 +104,9 @@ int main(void)
 	at_ui_build_main(&s, false, 2, &m);
 	CHECK_STR(m.menu_label[2], "turn anytether on");
 	CHECK_STR(m.wizard, "phone online - forwarding is off");
-	CHECK_STR(m.phone_line2, "xbox LAN 192.168.1.213");
-	CHECK_STR(m.phone_line3, "plugin 10.109.117.24");
-	CHECK_STR(m.phone_line4, "phone gw 10.109.117.1");
+	CHECK_STR(m.phone_line2, "xbox LAN 192.168.1.50");
+	CHECK_STR(m.phone_line3, "plugin 10.20.30.24");
+	CHECK_STR(m.phone_line4, "phone gw 10.20.30.1");
 	CHECK(at_ui_menu_action(&s, false, 2) ==
 	      AT_UI_ACTION_FORWARDING_ON);
 	s = snap_online();
@@ -391,7 +391,7 @@ int main(void)
 		bool saw_ip = false, saw_nat = false, saw_seq = false;
 		uint32_t i;
 		for (i = 0; i < d.line_count; i++) {
-			if (strstr(d.lines[i], "10.109.117.11"))
+			if (strstr(d.lines[i], "10.20.30.11"))
 				saw_ip = true;
 			if (strstr(d.lines[i], "verified"))
 				saw_nat = true;
@@ -546,17 +546,17 @@ int main(void)
 		for (i = 0; i < d.line_count; i++) {
 			if (strstr(d.lines[i],
 				   "xbox (title) LAN ip") &&
-			    strstr(d.lines[i], "192.168.1.213"))
+			    strstr(d.lines[i], "192.168.1.50"))
 				saw_lan = true;
 			if (strstr(d.lines[i],
 				   "xbox (title) phone ip") &&
 			    strstr(d.lines[i], "--"))
 				saw_phone = true;
 			if (strstr(d.lines[i], "plugin phone ip") &&
-			    strstr(d.lines[i], "10.109.117.24"))
+			    strstr(d.lines[i], "10.20.30.24"))
 				saw_plugin = true;
 			if (strstr(d.lines[i], "phone gateway") &&
-			    strstr(d.lines[i], "10.109.117.1"))
+			    strstr(d.lines[i], "10.20.30.1"))
 				saw_gw = true;
 			if (strstr(d.lines[i], "plugin publish") &&
 			    strstr(d.lines[i], "renfail 3"))

@@ -163,7 +163,16 @@ uint32_t at_ns_queue_prio_budget(uint32_t budget, bool bulk_queued)
 {
 	if (!bulk_queued || budget <= 4u)
 		return budget;
-	return budget - 4u; /* reserve 4/16 for bulk */
+	return budget - budget / 4u; /* reserve 1/4 for bulk */
+}
+
+uint32_t at_wait_step_us(uint32_t elapsed_us)
+{
+	if (elapsed_us < 2000u)
+		return 100u;
+	if (elapsed_us < 20000u)
+		return 250u;
+	return 1000u;
 }
 
 bool at_ns_stage_passthrough(uint32_t stage)

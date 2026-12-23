@@ -24,9 +24,10 @@
 #include "../../plugin/src/status.h"
 #include "../../plugin/src/ui_model.h"
 #include "../../plugin/src/guide.h"
+#include "panel_icon_png.h"
 
-#define AT_VERSION "Tether360 v8.2"
-#define AT_VERSION_SHORT "v8.2"
+#define AT_VERSION "Tether360 v1.0"
+#define AT_VERSION_SHORT "v1.0"
 
 static uint32_t g_ms;
 /* Real elapsed ms (KeQuerySystemTime), defined with the
@@ -124,8 +125,8 @@ static volatile int32_t ping_rtt_ms = -1;
 
 static void sleep_ms(uint32_t ms)
 {
-	if (ms < 2)
-		ms = 2;
+	if (ms < 1)
+		ms = 1;
 	int64_t interval = -(int64_t)ms * 10000;
 	g_ms += ms;
 	KeDelayExecutionThread(0, 0, &interval);
@@ -922,15 +923,33 @@ static bool session_alive(uint32_t gen)
 	return device_present && device_gen == gen && !plugin_disabled();
 }
 
-/* Wait for a completion flag; false on timeout/remove/disable. */
+/* Wait for a completion flag; false on timeout/remove/disable.
+ * v8.3: bounded spin first (immediate completions cost no
+ * scheduler round-trip), then at_wait_step_us delays
+ * (100/250/1000 us) instead of a flat 2 ms sleep that
+ * capped synchronous bulk OUT near ~500 frames/s. g_ms
+ * (the fake publish clock) advances only by whole ms
+ * actually waited, preserving v8.2 stale semantics.
+ * Wedged-TRB retirement in callers is unchanged. */
 static bool wait_done(volatile bool *flag, uint32_t gen, uint32_t timeout_ms)
 {
-	uint32_t waited = 0;
+	for (int spin = 0; spin < 256 && !*flag; spin++) {
+	}
+	uint32_t waited_us = 0;
+	uint32_t ms_credit_us = 0;
 	while (!*flag) {
-		if (!session_alive(gen) || waited >= timeout_ms)
+		if (!session_alive(gen) ||
+		    waited_us >= timeout_ms * 1000u)
 			return *flag;
-		sleep_ms(2);
-		waited += 2;
+		uint32_t step = at_wait_step_us(waited_us);
+		int64_t interval = -(int64_t)step * 10; /* 100 ns units */
+		KeDelayExecutionThread(0, 0, &interval);
+		waited_us += step;
+		ms_credit_us += step;
+		if (ms_credit_us >= 1000u) {
+			g_ms += ms_credit_us / 1000u;
+			ms_credit_us %= 1000u;
+		}
 	}
 	return true;
 }
@@ -1259,7 +1278,7 @@ static bool pump(uint32_t gen, uint32_t ms)
 		 * only, command application (forwarding-off
 		 * latch, reconnect pending) is exactly what
 		 * drain/poll then observe, and facts lag at
-		 * most one 2 ms iteration. */
+		 * most one 1 ms iteration. */
 		ui_poll(); /* v8: 1 Hz status/cmd, throttled inside */
 		if (g_netstack_enabled) {
 			if (g_ns_stage == 2 || g_ns_stage == 3)
@@ -1270,8 +1289,8 @@ static bool pump(uint32_t gen, uint32_t ms)
 		guide_poll();
 		if (waited >= ms)
 			return true;
-		sleep_ms(2);
-		waited += 2;
+		sleep_ms(1); /* v8.3: 2 ms -> 1 ms pump cadence */
+		waited += 1;
 	}
 }
 
@@ -3365,6 +3384,7 @@ static bool ui_have_prev;
 static uint32_t ui_last_cmd_seq;
 static AtStatusCommand ui_last_cmd;
 static AtStatusCommandResult ui_last_cmd_result;
+static uint32_t ui_reboot_at_real_ms; /* REBOOT cmd: due time */
 static AtStatusState ui_prev_state;
 static bool ui_have_prev_state;
 static uint32_t ui_last_toast_real_ms;
@@ -3519,6 +3539,14 @@ static void ui_apply_command(const AtStatusCommandRequest *req)
 			ui_rearm_forwarding("turn on");
 		}
 		break;
+	case AT_STATUS_CMD_REBOOT:
+		/* Omar: Nor does the rebooting. Cmd-file only,
+		 * fresh boot_id+seq already verified by caller,
+		 * delayed 2 s so the ack publishes first, logged,
+		 * HalReturnToFirmware(1)=reboot, never power-off. */
+		ui_reboot_at_real_ms = ns_tick_ms() + 2000u;
+		aw_plugin_log("ui: REBOOT command accepted seq %u, rebooting in 2 s", (unsigned)req->seq);
+		break;
 	default:
 		result = AT_STATUS_CMD_RESULT_REJECTED;
 		break;
@@ -3546,6 +3574,20 @@ static void ui_poll(void)
 		now_real - ui_last_poll_real_ms < 250)
 		return;
 	ui_last_poll_real_ms = now_real ? now_real : 1;
+	if (ui_reboot_at_real_ms &&
+	    (int32_t)(now_real - ui_reboot_at_real_ms) >= 0) {
+		ui_reboot_at_real_ms = 0;
+		HANDLE kernel = 0;
+		void *fn = 0;
+		NTSTATUS st = XexGetModuleHandle("xboxkrnl.exe", &kernel);
+		if (st == 0)
+			st = XexGetProcedureAddress(kernel, 40, &fn);
+		aw_plugin_log("ui: REBOOT now HalReturnToFirmware ordinal40 status=%u addr=0x%08X routine=1", (unsigned)st, (unsigned)(uint32_t)(uintptr_t)fn);
+		breadcrumb_ex("reboot command", true);
+		if (st == 0 && fn)
+			((void (*)(uint32_t))fn)(1u); /* HalRebootRoutine */
+		aw_plugin_log("ui: REBOOT resolve failed, staying up");
+	}
 	if (!ui_enabled()) {
 		/* Log snapshot still runs (not UI-gated), after
 		 * the (skipped) publish: see below. */
@@ -3855,6 +3897,10 @@ static volatile AtGuideMode guide_mode;
  * effective) otherwise reads its own unchanged flag as a
  * mode change and self-disables within a second (P1). */
 static AtGuideMode guide_requested_mode;
+/* Latched "row-reset" bit: cleared in-memory only after the
+ * guard reset persisted AND the flag was rewritten to plain
+ * "row" (one-time); 1 Hz re-read compares it exactly. */
+static bool guide_requested_guard_reset;
 static bool guide_decided;     /* latched off or enabled */
 static bool guide_latched_off;
 static uint32_t guide_last_flag_ms;
@@ -3873,6 +3919,17 @@ static AtGuideInputEdges guide_input_edges;
 static uint32_t guide_pad_index;
 static uint32_t guide_last_cmd_seq;
 static volatile bool guide_ui_active; /* poller-refreshed */
+/* Probe v2: Guide open/close transitions + any-button-edge
+ * raw markers, probe/row/panel, bounded log lines per boot.
+ * Per-pad edge state: a pad switch must not reseed/lose. */
+static AtGuideUiTracker guide_ui_tracker;
+/* v8.9 xui probe: scheduled read-only dumps after Guide
+ * open (first + second delay), hard-capped per boot. */
+static uint32_t guide_xui_due_ms[2];
+static uint32_t guide_xui_dumps;
+static AtGuideMarkerState guide_markers;
+static AtGuideInputEdges guide_marker_edges[4];
+static uint32_t guide_transition_logs;
 /* Panel readiness (P1): no overlay draw backend exists
  * yet (VdSwap prologue unpinned, overlay_draw_ok=0) and
  * no input-swallow hook exists (poller mask only, A would
@@ -3890,9 +3947,11 @@ static uint32_t guide_install_deferrals; /* Guide-open defers */
 static uint32_t guide_xam_base, guide_xam_size;
 
 #define GUIDE_WATCH_N AT_GUIDE_WATCH_COUNT
+/* Index order is load-bearing (hit drain, row summary,
+ * guide_chain[2] == 421 panel check): 714, 745, 421, 420. */
 static const uint32_t guide_ordinals[GUIDE_WATCH_N] = {
 	AT_GUIDE_ORD_MSG_BOX, AT_GUIDE_ORD_UNKNOWN_745,
-	AT_GUIDE_ORD_WMC_FALLBACK
+	AT_GUIDE_ORD_WMC_FALLBACK, AT_GUIDE_ORD_LAUNCH_TITLE
 };
 static uint32_t guide_stock[GUIDE_WATCH_N]; /* resolved xam addrs */
 static volatile uint32_t guide_chain[GUIDE_WATCH_N];
@@ -3907,8 +3966,9 @@ static uint32_t guide_hits_logged[GUIDE_WATCH_N];
 typedef struct {
 	uint32_t site;	 /* hud thunk address patched */
 	uint32_t ordinal;
-	uint32_t orig[2]; /* lis/ori words to restore */
+	uint32_t orig[2]; /* lis/ori words, or slot stock ptr */
 	bool live;
+	bool slot; /* import-slot pointer patch (orig[0]=stock) */
 } GuidePatch;
 static GuidePatch guide_patches[GUIDE_WATCH_N * AT_GUIDE_MAX_SITES];
 static uint32_t guide_patch_count;
@@ -3924,8 +3984,9 @@ static uint32_t guide_patch_count;
  * unidentified 745/421 stay a stated row-mode unknown:
  * if either takes >12 args, float args (f1-f13), a 64-bit
  * or float return, this integer-only hook would corrupt
- * the call. Guards until row logs identify them: 714/745
- * ALWAYS log + chain (suppress decide refuses non-421),
+ * the call. Guards until row logs identify them: 714/745/420
+ * ALWAYS log + chain (suppress decide refuses non-421;
+ * 420 XamLoaderLaunchTitle is watch/log/chain only, v8.7),
  * and 421 suppresses only on the pinned signature with
  * overlay+input readiness -- currently never. Row mode
  * itself is the identification step and is boot-guarded
@@ -4004,12 +4065,22 @@ static uint32_t guide_hook_421(uint32_t a0, uint32_t a1, uint32_t a2,
 		(uint32_t)(uintptr_t)__builtin_return_address(0),
 		a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
 }
+static uint32_t guide_hook_420(uint32_t a0, uint32_t a1, uint32_t a2,
+			       uint32_t a3, uint32_t a4, uint32_t a5,
+			       uint32_t a6, uint32_t a7, uint32_t a8,
+			       uint32_t a9, uint32_t a10, uint32_t a11)
+{
+	return guide_hook_common(3,
+		(uint32_t)(uintptr_t)__builtin_return_address(0),
+		a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+}
 static uint32_t guide_hook_addr(uint32_t idx)
 {
 	switch (idx) {
 	case 0: return (uint32_t)(uintptr_t)&guide_hook_714;
 	case 1: return (uint32_t)(uintptr_t)&guide_hook_745;
-	default: return (uint32_t)(uintptr_t)&guide_hook_421;
+	case 2: return (uint32_t)(uintptr_t)&guide_hook_421;
+	default: return (uint32_t)(uintptr_t)&guide_hook_420;
 	}
 }
 
@@ -4129,13 +4200,359 @@ static bool guide_module_image(HANDLE module, uint32_t *base,
 
 static const char *guide_ordinal_name(uint32_t ordinal)
 {
-	switch (ordinal) {
-	case AT_GUIDE_ORD_MSG_BOX: return "XamShowMessageBoxUI";
-	case AT_GUIDE_ORD_LAUNCH_TITLE: return "XamLoaderLaunchTitle";
-	case AT_GUIDE_ORD_NOTIFY: return "XNotifyQueueUI";
-	case AT_GUIDE_ORD_WMC_FALLBACK: return "unknown-wmc-fallback";
-	default: return "unknown";
+	/* xsdk imports names + 656/421 labels; NULL = unknown,
+	 * never guessed (guide.c table). */
+	const char *name = at_guide_ordinal_known_name(ordinal);
+	return name ? name : "unknown";
+}
+
+/* v8.9 hud XUI row-addition probe (read-only, patch=none):
+ * scan the hud image for Settings-label strings
+ * (Preferences/Family/System/Turn Off/Settings/Media,
+ * ASCII + UTF-16BE/LE), exact pointers to them, and
+ * 4-consecutive-pointer list candidates, logging offsets
+ * and context words, all bounded/capped. Runs on Guide
+ * open (+0.5 s and +6.5 s, so the Settings scene Omar
+ * navigates to is built), at most AT_GUIDE_XUI_MAX_DUMPS
+ * per boot. Target: an EXTRA row below System Settings
+ * named Tether360Manager; configapp overwrite rejected. */
+
+/* v8.16 xam CPU bulk dump (read-only, patch=none): xam
+ * resource table for SettingsTabSignedIn.xur is outside
+ * hud (0 refs in hud dump). CPU-copy xam image in 64 KB
+ * chunks, ONE chunk per guide_poll call with yield, only
+ * while Guide UI inactive, auto ~15 s after boot in xui
+ * mode: no Omar Guide open needed, no freeze. Files
+ * anytether_xam_cpu_%03u.bin, reassembled host-side. */
+static bool guide_xam_dump_started, guide_xam_dump_done;
+static uint32_t guide_xam_dump_off, guide_xam_dump_valid;
+static uint32_t guide_xam_dump_ok, guide_xam_dump_chunks;
+static void guide_xam_bulk_step(void)
+{
+	if (guide_xam_dump_done || guide_ui_active)
+		return;
+	if (!guide_xam_dump_started) {
+		HANDLE xam = 0;
+		uint32_t base = 0, size = 0;
+		uint32_t st = XexGetModuleHandle("xam.xex", &xam);
+		if (st != 0 || !guide_module_image(xam, &base, &size)) {
+			guide_xam_dump_done = true;
+			aw_plugin_log("guide: bulk xam cpu-copy failed handle_status=%u patch=none",
+				      (unsigned)st);
+			return;
+		}
+		guide_xam_base = base;
+		guide_xam_size = size;
+		uint32_t valid = 0;
+		while (valid < size &&
+		       MmIsAddressValid((void *)(uintptr_t)(base + valid)))
+			valid += 0x1000u;
+		if (valid > size) valid = size;
+		guide_xam_dump_valid = valid;
+		guide_xam_dump_chunks = (valid + 65535u) / 65536u;
+		guide_xam_dump_started = true;
+		aw_plugin_log("guide: bulk xam cpu-copy start base=0x%08X len=0x%X chunks=%u patch=none",
+			      (unsigned)base, (unsigned)valid,
+			      (unsigned)guide_xam_dump_chunks);
 	}
+	static uint8_t chunk[65536];
+	uint32_t off = guide_xam_dump_off;
+	uint32_t n = guide_xam_dump_valid - off;
+	if (n > 65536u) n = 65536u;
+	const volatile uint32_t *src =
+		(const volatile uint32_t *)(uintptr_t)
+		(guide_xam_base + off);
+	uint32_t *dst = (uint32_t *)chunk;
+	for (uint32_t w = 0; w < n / 4u; w++)
+		dst[w] = src[w];
+	char name[40];
+	aw_snprintf(name, sizeof name, "anytether_xam_cpu_%03u.bin",
+		    (unsigned)(off / 65536u));
+	if (aw_write_file_home(name, chunk, n))
+		guide_xam_dump_ok++;
+	guide_xam_dump_off += n;
+	sleep_ms(5);
+	if (guide_xam_dump_off >= guide_xam_dump_valid) {
+		guide_xam_dump_done = true;
+		aw_plugin_log("guide: bulk xam cpu-copy done chunks=%u/%u base=0x%08X len=0x%X patch=none",
+			      (unsigned)guide_xam_dump_ok,
+			      (unsigned)guide_xam_dump_chunks,
+			      (unsigned)guide_xam_base,
+			      (unsigned)guide_xam_dump_valid);
+	}
+}
+
+static void guide_xui_dump(const char *reason)
+{
+	HANDLE hud = 0;
+	uint32_t hud_base = 0, hud_size = 0;
+	uint32_t st = XexGetModuleHandle("hud.xex", &hud);
+	bool hud_img = st == 0 &&
+		       guide_module_image(hud, &hud_base, &hud_size);
+	guide_xui_dumps++;
+	if (!hud_img) {
+		aw_plugin_log("guide: xui dump=%u/%u reason=%s hud_ok=0 handle_status=%u patch=none",
+			      (unsigned)guide_xui_dumps,
+			      (unsigned)AT_GUIDE_XUI_MAX_DUMPS, reason,
+			      (unsigned)st);
+		return;
+	}
+	uint32_t valid = 0;
+	while (valid < hud_size &&
+	       MmIsAddressValid((void *)(uintptr_t)(hud_base + valid)))
+		valid += 0x1000u;
+	if (valid > hud_size)
+		valid = hud_size;
+	const uint8_t *bytes =
+		(const uint8_t *)(uintptr_t)hud_base;
+	/* v8.14 bulk dump, CPU-copy fix: v8.13 wrote the hud
+	 * image pointer straight to NtWriteFile and captured
+	 * encrypted code pages (.text entropy 7.998); kernel
+	 * file write reads backing store, CPU reads decrypt.
+	 * Copy each 64 KB chunk through CPU first, one file
+	 * per chunk, once per boot, auto on Guide open. */
+	static bool bulk_done;
+	if (!bulk_done) {
+		bulk_done = true;
+		static uint8_t chunk[8192];
+		uint32_t nchunks = (valid + 8191u) / 8192u;
+		uint32_t ok_chunks = 0;
+		for (uint32_t ci = 0; ci < nchunks; ci++) {
+			uint32_t off = ci * 8192u;
+			uint32_t n = valid - off;
+			if (n > 8192u) n = 8192u;
+			const volatile uint32_t *src =
+				(const volatile uint32_t *)(uintptr_t)
+				(hud_base + off);
+			uint32_t *dst = (uint32_t *)chunk;
+			for (uint32_t w = 0; w < n / 4u; w++)
+				dst[w] = src[w];
+			char name[40];
+			aw_snprintf(name, sizeof name,
+				    "anytether_hud_cpu_%02u.bin",
+				    (unsigned)ci);
+			if (aw_write_file_home(name, chunk, n))
+				ok_chunks++;
+			/* v8.15: yield between 8 KB chunks; the
+			 * v8.14 64 KB synchronous copy+write froze
+			 * Guide at Settings until dump finished. */
+			sleep_ms(5);
+		}
+		aw_plugin_log("guide: bulk hud cpu-copy chunks=%u/%u base=0x%08X len=0x%X patch=none",
+			      (unsigned)ok_chunks, (unsigned)nchunks,
+			      (unsigned)hud_base, (unsigned)valid);
+	}
+	const uint32_t *words =
+		(const uint32_t *)(uintptr_t)hud_base;
+	static AtGuideXuiStringDump sd;
+	static AtGuideXuiPtrDump pd;
+	static AtGuideXuiArrayDump ad;
+	at_guide_xui_scan_strings(bytes, valid, &sd);
+	at_guide_xui_scan_pointers(words, valid / 4u, hud_base,
+				   &sd, &pd);
+	at_guide_xui_scan_arrays(words, valid / 4u, hud_base,
+				 &sd, &ad);
+	aw_plugin_log("guide: xui dump=%u/%u reason=%s ms=%u hud_base=0x%08X hud_size=0x%X valid=0x%X strings_total=%u strings_kept=%u strings_overflow=%u ptrs_total=%u ptrs_kept=%u arrays_total=%u arrays_kept=%u patch=none",
+		      (unsigned)guide_xui_dumps,
+		      (unsigned)AT_GUIDE_XUI_MAX_DUMPS, reason,
+		      (unsigned)g_ms, (unsigned)hud_base,
+		      (unsigned)hud_size, (unsigned)valid,
+		      (unsigned)sd.total, (unsigned)sd.kept,
+		      (unsigned)sd.overflow, (unsigned)pd.total,
+		      (unsigned)pd.kept, (unsigned)ad.total,
+		      (unsigned)ad.kept);
+	for (uint32_t l = 0; l < AT_GUIDE_XUI_LABEL_COUNT; l++)
+		aw_plugin_log("guide: xui label=%s total=%u kept=%u",
+			      at_guide_xui_label(l),
+			      (unsigned)sd.per_label_total[l],
+			      (unsigned)sd.per_label_kept[l]);
+	for (uint32_t i = 0; i < sd.kept; i++) {
+		const AtGuideXuiString *h = &sd.hits[i];
+		aw_plugin_log("guide: xui string[%u] label=%s enc=%s addr=0x%08X offset=0x%X ctx_off=0x%X ctx=%08X %08X %08X %08X %08X %08X %08X %08X",
+			      (unsigned)i, at_guide_xui_label(h->label),
+			      at_guide_xui_encoding_name(
+				      (AtGuideXuiEncoding)h->encoding),
+			      (unsigned)(hud_base + h->offset),
+			      (unsigned)h->offset,
+			      (unsigned)h->ctx_offset,
+			      (unsigned)h->ctx[0], (unsigned)h->ctx[1],
+			      (unsigned)h->ctx[2], (unsigned)h->ctx[3],
+			      (unsigned)h->ctx[4], (unsigned)h->ctx[5],
+			      (unsigned)h->ctx[6], (unsigned)h->ctx[7]);
+	}
+	for (uint32_t i = 0; i < pd.kept; i++) {
+		const AtGuideXuiPtr *h = &pd.hits[i];
+		aw_plugin_log("guide: xui ptr[%u] label=%s addr=0x%08X offset=0x%X value=0x%08X string_off=0x%X ctx_off=0x%X ctx=%08X %08X %08X %08X %08X %08X %08X %08X",
+			      (unsigned)i, at_guide_xui_label(h->label),
+			      (unsigned)(hud_base + h->offset),
+			      (unsigned)h->offset, (unsigned)h->value,
+			      (unsigned)h->string_offset,
+			      (unsigned)h->ctx_offset,
+			      (unsigned)h->ctx[0], (unsigned)h->ctx[1],
+			      (unsigned)h->ctx[2], (unsigned)h->ctx[3],
+			      (unsigned)h->ctx[4], (unsigned)h->ctx[5],
+			      (unsigned)h->ctx[6], (unsigned)h->ctx[7]);
+	}
+	for (uint32_t i = 0; i < ad.kept; i++) {
+		const AtGuideXuiArray *h = &ad.hits[i];
+		aw_plugin_log("guide: xui array[%u] addr=0x%08X offset=0x%X distinct=%u labels=%s,%s,%s,%s string_offs=0x%X,0x%X,0x%X,0x%X ctx_off=0x%X ctx=%08X %08X %08X %08X %08X %08X %08X %08X",
+			      (unsigned)i,
+			      (unsigned)(hud_base + h->offset),
+			      (unsigned)h->offset,
+			      (unsigned)h->distinct,
+			      at_guide_xui_label(h->label[0]),
+			      at_guide_xui_label(h->label[1]),
+			      at_guide_xui_label(h->label[2]),
+			      at_guide_xui_label(h->label[3]),
+			      (unsigned)h->string_offset[0],
+			      (unsigned)h->string_offset[1],
+			      (unsigned)h->string_offset[2],
+			      (unsigned)h->string_offset[3],
+			      (unsigned)h->ctx_offset,
+			      (unsigned)h->ctx[0], (unsigned)h->ctx[1],
+			      (unsigned)h->ctx[2], (unsigned)h->ctx[3],
+			      (unsigned)h->ctx[4], (unsigned)h->ctx[5],
+			      (unsigned)h->ctx[6], (unsigned)h->ctx[7]);
+	}
+	{
+		static AtGuideXuiTableStringDump tsd;
+		static AtGuideXuiTablePtrDump tpd;
+		at_guide_xui_scan_table_strings(bytes, valid, &tsd);
+		at_guide_xui_scan_table_pointers(words, valid / 4u,
+						 hud_base, &tpd);
+		aw_plugin_log("guide: xui table region_off=0x%X region_len=0x%X strings=%u/%u ptrs=%u/%u patch=none",
+			      (unsigned)AT_GUIDE_XUI_TABLE_OFF,
+			      (unsigned)AT_GUIDE_XUI_TABLE_LEN,
+			      (unsigned)tsd.kept, (unsigned)tsd.total,
+			      (unsigned)tpd.kept, (unsigned)tpd.total);
+		for (uint32_t i = 0; i < tsd.kept; i++)
+			aw_plugin_log("guide: xui table_str[%u] offset=0x%X len=%u text=%s",
+				      (unsigned)i,
+				      (unsigned)tsd.hits[i].offset,
+				      (unsigned)tsd.hits[i].len,
+				      tsd.hits[i].text);
+		for (uint32_t i = 0; i < tpd.kept; i++) {
+			const AtGuideXuiTablePtr *h = &tpd.hits[i];
+			aw_plugin_log("guide: xui table_ptr[%u] offset=0x%X value=0x%08X target_off=0x%X ctx_off=0x%X ctx=%08X %08X %08X %08X %08X %08X %08X %08X",
+				      (unsigned)i, (unsigned)h->offset,
+				      (unsigned)h->value,
+				      (unsigned)h->target_offset,
+				      (unsigned)h->ctx_offset,
+				      (unsigned)h->ctx[0], (unsigned)h->ctx[1],
+				      (unsigned)h->ctx[2], (unsigned)h->ctx[3],
+				      (unsigned)h->ctx[4], (unsigned)h->ctx[5],
+				      (unsigned)h->ctx[6], (unsigned)h->ctx[7]);
+		}
+		static AtGuideXuiCodeRefDump crd;
+		at_guide_xui_scan_code_refs(words, valid / 4u,
+					    hud_base, &crd);
+		aw_plugin_log("guide: xui coderefs lis_sites=%u refs=%u/%u patch=none",
+			      (unsigned)crd.lis_sites,
+			      (unsigned)crd.kept, (unsigned)crd.total);
+		for (uint32_t i = 0; i < crd.kept; i++) {
+			const AtGuideXuiCodeRef *h = &crd.hits[i];
+			aw_plugin_log("guide: xui coderef[%u] offset=0x%X target_off=0x%X reg=%u kind=%s ctx_off=0x%X ctx=%08X %08X %08X %08X %08X %08X %08X %08X",
+				      (unsigned)i, (unsigned)h->offset,
+				      (unsigned)h->target_offset,
+				      (unsigned)h->reg,
+				      h->kind ? "addi" : "ori",
+				      (unsigned)h->ctx_offset,
+				      (unsigned)h->ctx[0], (unsigned)h->ctx[1],
+				      (unsigned)h->ctx[2], (unsigned)h->ctx[3],
+				      (unsigned)h->ctx[4], (unsigned)h->ctx[5],
+				      (unsigned)h->ctx[6], (unsigned)h->ctx[7]);
+		}
+	}
+	{
+		/* v8.12: getter at hud+0x10168 + byte table
+		 * hud+0x1D98 + callers. Read-only. */
+		for (uint32_t o = 0x10120u; o < 0x10220u && o + 16u <= valid; o += 16u)
+			aw_plugin_log("guide: xui fn off=0x%X words=%08X %08X %08X %08X",
+				      (unsigned)o, (unsigned)words[o/4u],
+				      (unsigned)words[o/4u+1u],
+				      (unsigned)words[o/4u+2u],
+				      (unsigned)words[o/4u+3u]);
+		for (uint32_t o = 0x1D80u; o < 0x1E20u && o + 16u <= valid; o += 16u)
+			aw_plugin_log("guide: xui bytes off=0x%X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X",
+				      (unsigned)o,
+				      bytes[o], bytes[o+1], bytes[o+2], bytes[o+3],
+				      bytes[o+4], bytes[o+5], bytes[o+6], bytes[o+7],
+				      bytes[o+8], bytes[o+9], bytes[o+10], bytes[o+11],
+				      bytes[o+12], bytes[o+13], bytes[o+14], bytes[o+15]);
+		static AtGuideXuiBranchRefDump brd;
+		at_guide_xui_scan_branch_refs(words, valid / 4u,
+					      0x100C0u, 0x101A0u, &brd);
+		aw_plugin_log("guide: xui branchrefs refs=%u/%u patch=none",
+			      (unsigned)brd.kept, (unsigned)brd.total);
+		for (uint32_t i = 0; i < brd.kept; i++)
+			aw_plugin_log("guide: xui branchref[%u] offset=0x%X target_off=0x%X link=%u",
+				      (unsigned)i, (unsigned)brd.hits[i].offset,
+				      (unsigned)brd.hits[i].target_offset,
+				      (unsigned)brd.hits[i].link);
+		/* v8.12: stub table + caller contexts. */
+		for (uint32_t si = 0; si < AT_GUIDE_XUI_STUB_COUNT; si++) {
+			uint32_t off[3];
+			if (at_guide_xui_stub_targets(words, valid / 4u, si, off))
+				aw_plugin_log("guide: xui stub[%u] off=0x%X targets=0x%X,0x%X,0x%X",
+					      (unsigned)si,
+					      (unsigned)(AT_GUIDE_XUI_STUB_OFF + si * AT_GUIDE_XUI_STUB_WORDS * 4u),
+					      (unsigned)off[0], (unsigned)off[1],
+					      (unsigned)off[2]);
+		}
+		for (uint32_t i = 0; i < brd.kept; i++) {
+			uint32_t co = brd.hits[i].offset;
+			if (brd.hits[i].target_offset != 0x10168u || co < 24u ||
+			    co + 16u > valid)
+				continue;
+			aw_plugin_log("guide: xui caller[%u] offset=0x%X ctx_off=0x%X ctx=%08X %08X %08X %08X %08X %08X %08X %08X %08X %08X",
+				      (unsigned)i, (unsigned)co,
+				      (unsigned)(co - 24u),
+				      (unsigned)words[(co-24u)/4u], (unsigned)words[(co-20u)/4u],
+				      (unsigned)words[(co-16u)/4u], (unsigned)words[(co-12u)/4u],
+				      (unsigned)words[(co-8u)/4u], (unsigned)words[(co-4u)/4u],
+				      (unsigned)words[co/4u], (unsigned)words[(co+4u)/4u],
+				      (unsigned)words[(co+8u)/4u], (unsigned)words[(co+12u)/4u]);
+		}
+		/* v8.13: li r3,14..19 sites + caller-cluster
+		 * code windows (list-builder hunt). Read-only. */
+		static AtGuideXuiLiDump lid;
+		at_guide_xui_scan_li_r3(words, valid / 4u, 14u, 19u, &lid);
+		aw_plugin_log("guide: xui lir3 refs=%u/%u patch=none",
+			      (unsigned)lid.kept, (unsigned)lid.total);
+		for (uint32_t i = 0; i < lid.kept; i++)
+			aw_plugin_log("guide: xui lir3[%u] offset=0x%X imm=%u",
+				      (unsigned)i,
+				      (unsigned)lid.hits[i].offset,
+				      (unsigned)lid.hits[i].imm);
+		static const uint32_t win[2][2] = {
+			{ 0x63C0u, 0x6900u }, { 0x10F80u, 0x11180u }
+		};
+		for (uint32_t wi = 0; wi < 2u; wi++)
+			for (uint32_t o = win[wi][0];
+			     o < win[wi][1] && o + 16u <= valid; o += 16u)
+				aw_plugin_log("guide: xui code off=0x%X words=%08X %08X %08X %08X",
+					      (unsigned)o,
+					      (unsigned)words[o/4u],
+					      (unsigned)words[o/4u+1u],
+					      (unsigned)words[o/4u+2u],
+					      (unsigned)words[o/4u+3u]);
+		static AtGuideXuiCodeRefDump wrd;
+		at_guide_xui_scan_code_refs_range(words, valid / 4u,
+						  hud_base, 0x1C00u, 0x2800u, &wrd);
+		aw_plugin_log("guide: xui widecoderefs refs=%u/%u patch=none",
+			      (unsigned)wrd.kept, (unsigned)wrd.total);
+		for (uint32_t i = 0; i < wrd.kept; i++)
+			aw_plugin_log("guide: xui widecoderef[%u] offset=0x%X target_off=0x%X reg=%u kind=%s",
+				      (unsigned)i, (unsigned)wrd.hits[i].offset,
+				      (unsigned)wrd.hits[i].target_offset,
+				      (unsigned)wrd.hits[i].reg,
+				      wrd.hits[i].kind ? "addi" : "ori");
+	}
+	aw_plugin_log("guide: xui dump done dump=%u strings=%u/%u ptrs=%u/%u arrays=%u/%u patch=none (candidate = evidence, not patch proof)",
+		      (unsigned)guide_xui_dumps, (unsigned)sd.kept,
+		      (unsigned)sd.total, (unsigned)pd.kept,
+		      (unsigned)pd.total, (unsigned)ad.kept,
+		      (unsigned)ad.total);
 }
 
 /* Read-only probe: resolve ordinals, scan hud thunks/slots,
@@ -4253,6 +4670,99 @@ static bool guide_probe(AtGuideScan *scan_out, uint32_t *hud_base_out,
 			      (unsigned)(*hud_base_out +
 					 scan_out->foreign[i].offset),
 			      (unsigned)scan_out->foreign[i].target);
+	/* Probe v2 (2026-12-23): thunk scan found 0 sites for
+	 * 714/745/421, so dump hud import-slot candidates:
+	 * every hud word pointing into xam, annotated with the
+	 * ordinal whose resolved address it equals. Resolve a
+	 * bounded ordinal range once (read-only lookups);
+	 * slot candidates are evidence, not patch proof. */
+	{
+		const uint32_t *hw =
+			(const uint32_t *)(uintptr_t)*hud_base_out;
+		aw_plugin_log("guide: probe hud_header words=%08X %08X %08X %08X xex2_magic=%u",
+			      (unsigned)hw[0], (unsigned)hw[1],
+			      (unsigned)hw[2], (unsigned)hw[3],
+			      (unsigned)(hw[0] == 0x58455832u));
+		static AtGuideOrdinalAddr table[AT_GUIDE_ORDINAL_TABLE_MAX];
+		uint32_t resolved = 0;
+		for (uint32_t ord = 1;
+		     ord <= AT_GUIDE_ORDINAL_TABLE_MAX; ord++) {
+			void *addr = 0;
+			NTSTATUS pst = XexGetProcedureAddress(
+				xam, ord, &addr);
+			table[ord - 1].ordinal = ord;
+			table[ord - 1].addr =
+				pst == 0 ?
+					(uint32_t)(uintptr_t)addr : 0;
+			if (table[ord - 1].addr)
+				resolved++;
+		}
+		static AtGuideSlotDump dump;
+		at_guide_scan_slots(hw, valid / 4u, xam_base,
+				    xam_size, table,
+				    AT_GUIDE_ORDINAL_TABLE_MAX, &dump);
+		aw_plugin_log("guide: probe slots xam_ordinals_resolved=%u/%u slot_total=%u kept=%u overflow=%u matched=%u patch=none",
+			      (unsigned)resolved,
+			      (unsigned)AT_GUIDE_ORDINAL_TABLE_MAX,
+			      (unsigned)dump.total,
+			      (unsigned)dump.kept,
+			      (unsigned)dump.overflow,
+			      (unsigned)dump.matched);
+		for (uint32_t i = 0; i < dump.kept; i++)
+			aw_plugin_log("guide: probe slot[%u] addr=0x%08X value=0x%08X ordinal=%u name=%s",
+				      (unsigned)i,
+				      (unsigned)(*hud_base_out +
+						 dump.slots[i].offset),
+				      (unsigned)dump.slots[i].value,
+				      (unsigned)dump.slots[i].ordinal,
+				      dump.slots[i].ordinal ?
+					      guide_ordinal_name(
+						      dump.slots[i]
+							      .ordinal) :
+					      "unknown");
+		if (guide_mode == AT_GUIDE_XUI) {
+			/* v8.9: every IAT slot in the proven
+			 * hud+0x400..0x7A4 table with its
+			 * ordinal + known name (xsdk imports
+			 * only; unknown stays unknown). No
+			 * XUI/scene/list name is known for
+			 * these ordinals: that absence is the
+			 * finding, the string/list scan is
+			 * the route. Read-only, patch=none. */
+			uint32_t iat_total = 0, iat_matched = 0,
+				 iat_named = 0;
+			for (uint32_t off = AT_GUIDE_IAT_LO;
+			     off < 0x7A8u && off + 4u <= valid;
+			     off += 4u) {
+				uint32_t value = hw[off / 4u];
+				uint32_t ordinal =
+					at_guide_ordinal_for_addr(
+						table,
+						AT_GUIDE_ORDINAL_TABLE_MAX,
+						value);
+				const char *name = ordinal ?
+					at_guide_ordinal_known_name(
+						ordinal) : NULL;
+				iat_total++;
+				if (ordinal)
+					iat_matched++;
+				if (name)
+					iat_named++;
+				aw_plugin_log("guide: xui iat slot=0x%08X offset=0x%X value=0x%08X ordinal=%u name=%s",
+					      (unsigned)(*hud_base_out +
+							 off),
+					      (unsigned)off,
+					      (unsigned)value,
+					      (unsigned)ordinal,
+					      name ? name : "unknown");
+			}
+			aw_plugin_log("guide: xui iat done slots=%u matched=%u named=%u unknown=%u patch=none",
+				      (unsigned)iat_total,
+				      (unsigned)iat_matched,
+				      (unsigned)iat_named,
+				      (unsigned)(iat_total - iat_named));
+		}
+	}
 	return true;
 }
 
@@ -4280,8 +4790,480 @@ static bool guide_thunk_write(uint32_t site, uint32_t target)
 	return true;
 }
 
+
+/* v8.18 identical-scene-copy patch-probe (Omar approved):
+ * copy the three SettingsTab XUI scenes byte-identical into
+ * plugin buffers and patch only each XUIZ entry offset word
+ * to point at the copy. Guide -> Settings unchanged proves
+ * the loader reads the entry table at runtime; a missing/
+ * broken Settings scene proves it validates/caches. No row
+ * added yet. Boot-guarded risky mode, restore on flag off. */
+#define GUIDE_XUIZ_SCENES 4u
+#define GUIDE_XUIZ_SCENE_MAX 2048u
+static uint8_t guide_xuiz_copy[GUIDE_XUIZ_SCENES]
+			      [GUIDE_XUIZ_SCENE_MAX]
+	__attribute__((aligned(16)));
+static struct {
+	uint32_t entry_addr; /* hud addr of entry start */
+	uint32_t orig_offset;
+	uint32_t new_offset;
+	uint32_t size;
+	bool live;
+	const char *name;
+} guide_xuiz_patches[GUIDE_XUIZ_SCENES];
+static uint32_t guide_xuiz_patch_count;
+/* Custom panel logo: xam sharedres XUIZ entry
+ * XboxSmartGlass_LogoTM.png patched to Omar's approved
+ * whole white Tether360 logo (panel_icon_png.h), centered
+ * in the widened 360x46 imgTitle header box. Same
+ * boot guard / flag-off restore as the hud scene patches;
+ * install refuses entirely on any xam entry mismatch so
+ * the stock SmartGlass logo can never show. */
+static struct {
+	uint32_t entry_addr;
+	uint32_t orig_offset;
+	uint32_t orig_size;
+	bool live;
+} guide_panel_icon_patch;
+
+static void guide_xuiz_write_offset(uint32_t entry_addr,
+				    uint32_t offset)
+{
+	volatile uint8_t *w =
+		(volatile uint8_t *)(uintptr_t)(entry_addr + 4u);
+	w[0] = (uint8_t)(offset >> 24);
+	w[1] = (uint8_t)(offset >> 16);
+	w[2] = (uint8_t)(offset >> 8);
+	w[3] = (uint8_t)offset;
+}
+static void guide_xuiz_write_size(uint32_t entry_addr,
+				    uint32_t size)
+{
+	volatile uint8_t *w =
+		(volatile uint8_t *)(uintptr_t)entry_addr;
+	w[0] = (uint8_t)(size >> 24);
+	w[1] = (uint8_t)(size >> 16);
+	w[2] = (uint8_t)(size >> 8);
+	w[3] = (uint8_t)size;
+}
+static uint32_t guide_xuiz_read_offset(uint32_t entry_addr)
+{
+	const volatile uint8_t *w =
+		(const volatile uint8_t *)(uintptr_t)(entry_addr + 4u);
+	return ((uint32_t)w[0] << 24) | ((uint32_t)w[1] << 16) |
+	       ((uint32_t)w[2] << 8) | (uint32_t)w[3];
+}
+static void guide_xuiz_restore(const char *why)
+{
+	for (uint32_t i = 0; i < guide_xuiz_patch_count; i++) {
+		if (!guide_xuiz_patches[i].live)
+			continue;
+		guide_xuiz_write_offset(
+			guide_xuiz_patches[i].entry_addr,
+			guide_xuiz_patches[i].orig_offset);
+		guide_xuiz_write_size(
+			guide_xuiz_patches[i].entry_addr,
+			guide_xuiz_patches[i].size);
+		guide_xuiz_patches[i].live = false;
+		aw_plugin_log("guide: xuiz-copy restore name=%s entry=0x%08X offset=0x%X why=%s",
+			      guide_xuiz_patches[i].name,
+			      (unsigned)guide_xuiz_patches[i].entry_addr,
+			      (unsigned)guide_xuiz_patches[i].orig_offset,
+			      why);
+	}
+	guide_xuiz_patch_count = 0;
+}
+
+
+
+/* v8.23 in-Guide panel: SmartGlassInfo.xur scene buffer
+ * (4th XUIZ patch) with heading/details texts replaced
+ * in place (same lengths, space-padded) and refreshed
+ * from plugin status in guide_poll. No .xex launch. */
+static uint32_t guide_panel_head_off, guide_panel_head_len;
+static uint32_t guide_panel_body_off, guide_panel_body_len;
+static uint32_t guide_panel_body2_off, guide_panel_body2_len;
+static bool guide_panel_scene_live;
+static uint32_t guide_panel_last_update_ms;
+
+static bool guide_panel_find_text(uint8_t *buf, uint32_t len,
+				  const char *needle,
+				  uint32_t *off_out,
+				  uint32_t *len_out)
+{
+	uint32_t nl = strlen(needle);
+	if (nl > len)
+		return false;
+	for (uint32_t i = 0; i + nl <= len; i++) {
+		if (memcmp(buf + i, needle, nl) == 0) {
+			*off_out = i;
+			*len_out = nl;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void guide_panel_set_text(uint8_t *buf, uint32_t off,
+				 uint32_t cap, const char *text)
+{
+	uint32_t i = 0;
+	for (; i < cap && text[i]; i++)
+		buf[off + i] = (uint8_t)text[i];
+	for (; i < cap; i++)
+		buf[off + i] = ' ';
+}
+
+static void guide_panel_update_text(void)
+{
+	if (!guide_panel_scene_live)
+		return;
+	uint8_t *buf = guide_xuiz_copy[3];
+	char line[256];
+	const AtStatusSnapshot *snap =
+		ui_have_prev ? &ui_prev_snap : NULL;
+	guide_panel_set_text(buf, guide_panel_head_off,
+			     guide_panel_head_len, "Tether360");
+	if (!snap) {
+		guide_panel_set_text(buf, guide_panel_body_off,
+			guide_panel_body_len,
+			"Status: starting\r\nPhone: not plugged in\r\n"
+			"Plug the phone USB cable and turn on "
+			"USB tethering.");
+		guide_panel_set_text(buf, guide_panel_body2_off,
+			guide_panel_body2_len,
+			"Press B to go back.\r\n\r\nby: @omar512876");
+		return;
+	}
+	aw_snprintf(line, sizeof line,
+		"Status: %s\r\nPhone: %s\r\n"
+		"Phone IP: %u.%u.%u.%u\r\n"
+		"Xbox IP: %u.%u.%u.%u\r\n"
+		"Gateway: %u.%u.%u.%u",
+		at_status_state_label(snap->state),
+		snap->phone_name[0] ? snap->phone_name :
+			"not plugged in",
+		(snap->plugin_ip >> 24) & 255,
+		(snap->plugin_ip >> 16) & 255,
+		(snap->plugin_ip >> 8) & 255,
+		snap->plugin_ip & 255,
+		(snap->title_ip >> 24) & 255,
+		(snap->title_ip >> 16) & 255,
+		(snap->title_ip >> 8) & 255,
+		snap->title_ip & 255,
+		(snap->gateway >> 24) & 255,
+		(snap->gateway >> 16) & 255,
+		(snap->gateway >> 8) & 255,
+		snap->gateway & 255);
+	guide_panel_set_text(buf, guide_panel_body_off,
+			     guide_panel_body_len, line);
+	aw_snprintf(line, sizeof line,
+		"Download: %u kbit/s\r\nUpload: %u kbit/s\r\n"
+		"Session: %u KB\r\nForwarding: %s\r\n"
+		"Press B to go back.\r\n\r\nby: @omar512876",
+		(unsigned)(snap->down_bps / 1000),
+		(unsigned)(snap->up_bps / 1000),
+		(unsigned)(snap->session_bytes / 1024),
+		snap->forwarding_active ? "active" : "off");
+	guide_panel_set_text(buf, guide_panel_body2_off,
+			     guide_panel_body2_len, line);
+}
+
+/* False only for retryable guard-persist failure. */
+static bool guide_xuiz_install(void)
+{
+	static const char *names[GUIDE_XUIZ_SCENES] = {
+		"SettingsTabSignedIn.xur",
+		"SettingsTabServer.xur",
+		"SettingsTabSignedOut.xur",
+		AT_GUIDE_PANEL_SCENE_NAME,
+	};
+	static const uint32_t sizes[GUIDE_XUIZ_SCENES] = {
+		0x357u, 0x223u, 0x2C7u, AT_GUIDE_PANEL_SCENE_SIZE,
+	};
+	if (ui_safe_mode || g_ns_safe_mode) {
+		aw_plugin_log("guide: xuiz-copy refused reason=safe-mode patch=none");
+		return true;
+	}
+	HANDLE hud = 0;
+	uint32_t hud_base = 0, hud_size = 0;
+	uint32_t st = XexGetModuleHandle("hud.xex", &hud);
+	if (st != 0 || !guide_module_image(hud, &hud_base, &hud_size)) {
+		aw_plugin_log("guide: xuiz-copy refused reason=hud-image handle_status=%u patch=none",
+			      (unsigned)st);
+		return true;
+	}
+	uint32_t valid = 0;
+	while (valid < hud_size &&
+	       MmIsAddressValid((void *)(uintptr_t)(hud_base + valid)))
+		valid += 0x1000u;
+	if (valid > hud_size)
+		valid = hud_size;
+	if (valid <= AT_GUIDE_XUIZ_ARCHIVE_OFF) {
+		aw_plugin_log("guide: xuiz-copy refused reason=hud-valid-too-small valid=0x%X patch=none",
+			      (unsigned)valid);
+		return true;
+	}
+	const uint8_t *arc = (const uint8_t *)(uintptr_t)
+		(hud_base + AT_GUIDE_XUIZ_ARCHIVE_OFF);
+	uint32_t arc_len = valid - AT_GUIDE_XUIZ_ARCHIVE_OFF;
+	uint32_t ntl = at_guide_xuiz_name_table_len(arc, arc_len);
+	if (!ntl) {
+		aw_plugin_log("guide: xuiz-copy refused reason=xuiz-header-invalid patch=none");
+		return true;
+	}
+	AtGuideXuizEntry entries[GUIDE_XUIZ_SCENES] = {0};
+	for (uint32_t i = 0; i < GUIDE_XUIZ_SCENES; i++) {
+		if (!at_guide_xuiz_find(arc, arc_len, names[i],
+					&entries[i]) ||
+		    entries[i].size != sizes[i] ||
+		    entries[i].size > GUIDE_XUIZ_SCENE_MAX) {
+			aw_plugin_log("guide: xuiz-copy refused reason=entry-mismatch name=%s size=0x%X expected=0x%X patch=none",
+				      names[i],
+				      (unsigned)entries[i].size,
+				      (unsigned)sizes[i]);
+			return true;
+		}
+		/* CPU copy (decrypts), verify byte-identical. */
+		const volatile uint8_t *src =
+			(const volatile uint8_t *)(uintptr_t)
+			(hud_base + AT_GUIDE_XUIZ_ARCHIVE_OFF +
+			 entries[i].data_off);
+		for (uint32_t k = 0; k < entries[i].size; k++)
+			guide_xuiz_copy[i][k] = src[k];
+		if (memcmp(guide_xuiz_copy[i], (const void *)src,
+			   entries[i].size) != 0) {
+			aw_plugin_log("guide: xuiz-copy refused reason=copy-verify name=%s patch=none",
+				      names[i]);
+			return true;
+		}
+	}
+	static uint32_t built_len[GUIDE_XUIZ_SCENES];
+	static bool built_added[GUIDE_XUIZ_SCENES];
+	for (uint32_t i = 0; i < GUIDE_XUIZ_SCENES; i++) {
+		built_len[i] = entries[i].size;
+		built_added[i] = false;
+		if (guide_mode == AT_GUIDE_XUI_ROW && i < 3u) {
+			static uint8_t tmp[GUIDE_XUIZ_SCENE_MAX];
+			uint32_t olen = 0;
+			bool added = false;
+			if (!at_guide_xuib_add_tether_row(
+				    guide_xuiz_copy[i],
+				    entries[i].size, tmp,
+				    sizeof tmp, &olen, &added)) {
+				aw_plugin_log("guide: xuiz-row refused reason=scene-build name=%s patch=none",
+					      names[i]);
+				return true;
+			}
+			memcpy(guide_xuiz_copy[i], tmp, olen);
+			built_len[i] = olen;
+			built_added[i] = added;
+		}
+	}
+	if (guide_mode == AT_GUIDE_XUI_ROW) {
+		/* v8.24 branding: rebuild panel STRN (heading
+		 * Tether360, SmartGlass logos -> network icon
+		 * icon). v8.23 prefix search matched inside
+		 * the body string, heading never replaced. */
+		static uint8_t ptmp[GUIDE_XUIZ_SCENE_MAX];
+		uint32_t plen = 0;
+		if (!at_guide_xuib_brand_panel(guide_xuiz_copy[3],
+					       sizes[3], ptmp,
+					       sizeof ptmp, &plen)) {
+			aw_plugin_log("guide: panel refused reason=brand-build patch=none");
+			return true;
+		}
+		memcpy(guide_xuiz_copy[3], ptmp, plen);
+		built_len[3] = plen;
+		aw_plugin_log("guide: panel branded heading=Tether360 logos=whole-tether360-centered size=0x%X",
+			      (unsigned)plen);
+		uint8_t *pb = guide_xuiz_copy[3];
+		if (!guide_panel_find_text(pb, plen,
+				"Tether360",
+				&guide_panel_head_off,
+				&guide_panel_head_len) ||
+		    !guide_panel_find_text(pb, plen,
+				"Get unique experiences",
+				&guide_panel_body_off,
+				&guide_panel_body_len) ||
+		    !guide_panel_find_text(pb, plen,
+				"Xbox SmartGlass is available",
+				&guide_panel_body2_off,
+				&guide_panel_body2_len)) {
+			aw_plugin_log("guide: panel refused reason=text-not-found patch=none");
+			return true;
+		}
+		/* Full string lengths (find matched prefix):
+		 * extend to the NUL. */
+		while (pb[guide_panel_body_off +
+			  guide_panel_body_len])
+			guide_panel_body_len++;
+		while (pb[guide_panel_body2_off +
+			  guide_panel_body2_len])
+			guide_panel_body2_len++;
+		guide_panel_scene_live = true;
+		guide_panel_update_text();
+		guide_panel_scene_live = false;
+	}
+	/* Validate the xam sharedres icon entry BEFORE any
+	 * patching (xui-row only): exact archive/entry pins
+	 * from the xam CPU dump, else refuse patch=none. */
+	uint32_t icon_entry_addr = 0, icon_new_offset = 0;
+	AtGuideXuizEntry icon_entry = {0};
+	if (guide_mode == AT_GUIDE_XUI_ROW) {
+		HANDLE xam = 0;
+		uint32_t xam_base = 0, xam_size = 0;
+		uint32_t xst = XexGetModuleHandle("xam.xex", &xam);
+		bool xok = xst == 0 &&
+			guide_module_image(xam, &xam_base, &xam_size) &&
+			xam_size > AT_GUIDE_XAM_SHAREDRES_ARCHIVE_OFF;
+		uint32_t xvalid = 0;
+		if (xok) {
+			while (xvalid < xam_size &&
+			       MmIsAddressValid((void *)(uintptr_t)
+						(xam_base + xvalid)))
+				xvalid += 0x1000u;
+			if (xvalid > xam_size)
+				xvalid = xam_size;
+			xok = xvalid >
+				AT_GUIDE_XAM_SHAREDRES_ARCHIVE_OFF;
+		}
+		uint32_t xntl = 0;
+		if (xok) {
+			const uint8_t *xarc = (const uint8_t *)
+				(uintptr_t)(xam_base +
+				AT_GUIDE_XAM_SHAREDRES_ARCHIVE_OFF);
+			uint32_t xarc_len = xvalid -
+				AT_GUIDE_XAM_SHAREDRES_ARCHIVE_OFF;
+			xntl = at_guide_xuiz_name_table_len(xarc,
+							    xarc_len);
+			xok = xntl == 0x11B1u &&
+				at_guide_xuiz_find(xarc, xarc_len,
+					AT_GUIDE_PANEL_ICON_ENTRY_NAME,
+					&icon_entry) &&
+				icon_entry.size ==
+					AT_GUIDE_PANEL_ICON_ENTRY_SIZE &&
+				icon_entry.entry_off == 0xD83u &&
+				icon_entry.offset == 0x2C5DCu &&
+				at_panel_icon_png[0] == 0x89 &&
+				at_panel_icon_png[1] == 'P' &&
+				at_panel_icon_png[2] == 'N' &&
+				at_panel_icon_png[3] == 'G' &&
+				at_guide_xuiz_offset_for_buffer(xam_base,
+					AT_GUIDE_XAM_SHAREDRES_ARCHIVE_OFF,
+					xntl,
+					(uint32_t)(uintptr_t)
+						at_panel_icon_png,
+					&icon_new_offset);
+			if (xok)
+				icon_entry_addr = xam_base +
+					AT_GUIDE_XAM_SHAREDRES_ARCHIVE_OFF +
+					icon_entry.entry_off;
+		}
+		if (!xok) {
+			aw_plugin_log("guide: panel-icon refused reason=xam-entry-mismatch size=0x%X entry_off=0x%X offset=0x%X patch=none",
+				      (unsigned)icon_entry.size,
+				      (unsigned)icon_entry.entry_off,
+				      (unsigned)icon_entry.offset);
+			return true;
+		}
+	}
+	if (!at_guide_guard_begin_risky(&guide_guard, guide_mode)) {
+		aw_plugin_log("guide: xuiz-copy refused reason=guard blacklist=0x%X strikes=%u patch=none",
+			      (unsigned)guide_guard.blacklist_mask,
+			      (unsigned)guide_guard.strikes);
+		return true;
+	}
+	if (!guide_guard_persist()) {
+		aw_plugin_log("guide: xuiz-copy deferred reason=guard-persist-failed will-retry patch=none");
+		return false;
+	}
+	guide_xuiz_patch_count = 0;
+	for (uint32_t i = 0; i < GUIDE_XUIZ_SCENES; i++) {
+		uint32_t entry_addr = hud_base +
+			AT_GUIDE_XUIZ_ARCHIVE_OFF + entries[i].entry_off;
+		uint32_t new_offset = 0;
+		uint32_t buf_addr =
+			(uint32_t)(uintptr_t)guide_xuiz_copy[i];
+		if (!at_guide_xuiz_offset_for_buffer(
+			    hud_base, AT_GUIDE_XUIZ_ARCHIVE_OFF, ntl,
+			    buf_addr, &new_offset) ||
+		    guide_xuiz_read_offset(entry_addr) !=
+			    entries[i].offset) {
+			aw_plugin_log("guide: xuiz-copy refused reason=offset-reverify name=%s patch=none-so-far-restoring",
+				      names[i]);
+			guide_xuiz_restore("install-refused");
+			at_guide_guard_stable_clear(&guide_guard);
+			guide_persist_owed_try(2);
+			return true;
+		}
+		guide_xuiz_patches[i].entry_addr = entry_addr;
+		guide_xuiz_patches[i].orig_offset = entries[i].offset;
+		guide_xuiz_patches[i].new_offset = new_offset;
+		guide_xuiz_patches[i].size = entries[i].size;
+		guide_xuiz_patches[i].name = names[i];
+		guide_xuiz_write_size(entry_addr, built_len[i]);
+		guide_xuiz_write_offset(entry_addr, new_offset);
+		guide_xuiz_patches[i].live = true;
+		guide_xuiz_patch_count++;
+		aw_plugin_log("guide: xuiz-copy patched name=%s entry=0x%08X size=0x%X orig_offset=0x%X new_offset=0x%X buffer=0x%08X readback=0x%X identical=%u row_added=%u new_size=0x%X",
+			      names[i], (unsigned)entry_addr,
+			      (unsigned)entries[i].size,
+			      (unsigned)entries[i].offset,
+			      (unsigned)new_offset, (unsigned)buf_addr,
+			      (unsigned)guide_xuiz_read_offset(entry_addr),
+			      built_added[i] ? 0u : 1u,
+			      built_added[i] ? 1u : 0u,
+			      (unsigned)built_len[i]);
+	}
+	if (guide_mode == AT_GUIDE_XUI_ROW) {
+		if (guide_xuiz_read_offset(icon_entry_addr) !=
+		    icon_entry.offset) {
+			aw_plugin_log("guide: panel-icon refused reason=offset-reverify restoring-all");
+			guide_xuiz_restore("install-refused");
+			at_guide_guard_stable_clear(&guide_guard);
+			guide_persist_owed_try(2);
+			return true;
+		}
+		guide_panel_icon_patch.entry_addr = icon_entry_addr;
+		guide_panel_icon_patch.orig_offset = icon_entry.offset;
+		guide_panel_icon_patch.orig_size = icon_entry.size;
+		guide_xuiz_write_size(icon_entry_addr,
+				      AT_PANEL_ICON_PNG_LEN);
+		guide_xuiz_write_offset(icon_entry_addr,
+					icon_new_offset);
+		guide_panel_icon_patch.live = true;
+		aw_plugin_log("guide: panel-icon patched name=%s entry=0x%08X orig_size=0x%X new_size=0x%X orig_offset=0x%X new_offset=0x%X readback=0x%X",
+			      AT_GUIDE_PANEL_ICON_ENTRY_NAME,
+			      (unsigned)icon_entry_addr,
+			      (unsigned)icon_entry.size,
+			      (unsigned)AT_PANEL_ICON_PNG_LEN,
+			      (unsigned)icon_entry.offset,
+			      (unsigned)icon_new_offset,
+			      (unsigned)guide_xuiz_read_offset(
+					icon_entry_addr));
+	}
+	guide_panel_scene_live =
+		guide_mode == AT_GUIDE_XUI_ROW;
+	guide_patched = true;
+	guide_ever_installed = true;
+	guide_patched_ms = g_ms;
+	guide_exercised_this_boot = false;
+	guide_exercised_ms = 0;
+	guide_stable_cleared = false;
+	aw_plugin_log("guide: xuiz-copy install done mode=%s patched_entries=%u panel_icon=%u row_added=%u risky_clear_requires=guide-open-close+stable",
+		      at_guide_mode_name(guide_mode),
+		      (unsigned)guide_xuiz_patch_count,
+		      guide_panel_icon_patch.live ? 1u : 0u,
+		      guide_mode == AT_GUIDE_XUI_ROW ? 1u : 0u);
+	breadcrumb_ex("guide xuiz-copy probe installed", true);
+	return true;
+}
+
 static void guide_unpatch_all(const char *why)
 {
+	guide_panel_scene_live = false;
+	guide_xuiz_restore(why);
 	for (uint32_t i = 0; i < guide_patch_count; i++) {
 		GuidePatch *gp = &guide_patches[i];
 		if (!gp->live)
@@ -4352,8 +5334,10 @@ static bool guide_install(const AtGuideScan *scan, uint32_t hud_base,
 			      "first-intercept-hit+stable");
 	uint32_t installed = 0;
 	for (uint32_t idx = 0; idx < GUIDE_WATCH_N; idx++) {
+		bool slot_ok = guide_stock[idx] &&
+			at_guide_scan_slot_patchable(scan, idx);
 		if (!guide_stock[idx] ||
-		    !at_guide_scan_patchable(scan, idx)) {
+		    (!at_guide_scan_patchable(scan, idx) && !slot_ok)) {
 			aw_plugin_log("guide: install ordinal=%u skipped stock=0x%08X sites=%u overflow=%u foreign_thunks=%u reason=%s",
 				      (unsigned)guide_ordinals[idx],
 				      (unsigned)guide_stock[idx],
@@ -4368,6 +5352,42 @@ static bool guide_install(const AtGuideScan *scan, uint32_t hud_base,
 			continue;
 		}
 		guide_chain[idx] = guide_stock[idx];
+		if (!at_guide_scan_patchable(scan, idx) && slot_ok) {
+			/* No thunk (probe v2): patch the unique
+			 * hud IAT slot pointer, single aligned
+			 * word store, re-verify stock first.
+			 * Log+chain only; suppress gate unchanged
+			 * (unpinned = never suppress). */
+			uint32_t site = hud_base +
+				scan->slot_sites[idx][0].offset;
+			volatile uint32_t *w =
+				(volatile uint32_t *)(uintptr_t)site;
+			if (*w != guide_stock[idx]) {
+				aw_plugin_log("guide: install ordinal=%u slot=0x%08X refused value=0x%08X stock=0x%08X reason=slot-changed",
+					      (unsigned)guide_ordinals[idx],
+					      (unsigned)site, (unsigned)*w,
+					      (unsigned)guide_stock[idx]);
+				continue;
+			}
+			GuidePatch *gp =
+				&guide_patches[guide_patch_count];
+			gp->site = site;
+			gp->ordinal = guide_ordinals[idx];
+			gp->orig[0] = *w;
+			gp->orig[1] = 0;
+			gp->slot = true;
+			*w = guide_hook_addr(idx);
+			gp->live = true;
+			guide_patch_count++;
+			installed++;
+			guide_ever_installed = true;
+			aw_plugin_log("guide: install ordinal=%u slot=0x%08X hook=0x%08X chain_original=0x%08X chain=stock-iatslot suppress_gate=log+chain",
+				      (unsigned)guide_ordinals[idx],
+				      (unsigned)site,
+				      (unsigned)guide_hook_addr(idx),
+				      (unsigned)guide_chain[idx]);
+			continue;
+		}
 		for (uint32_t s = 0; s < scan->site_count[idx]; s++) {
 			uint32_t site = hud_base +
 					scan->sites[idx][s].offset;
@@ -4403,6 +5423,7 @@ static bool guide_install(const AtGuideScan *scan, uint32_t hud_base,
 			gp->ordinal = guide_ordinals[idx];
 			gp->orig[0] = w[0];
 			gp->orig[1] = w[1];
+			gp->slot = false;
 			if (!guide_thunk_write(site,
 					       guide_hook_addr(idx))) {
 				aw_plugin_log("guide: install ordinal=%u site=0x%08X refused reason=hook-out-of-branch-range hook=0x%08X (no torn two-word patch)",
@@ -4497,6 +5518,7 @@ static void guide_disable_now(const char *why)
 	}
 	guide_mode = AT_GUIDE_OFF;
 	guide_requested_mode = AT_GUIDE_OFF;
+	guide_requested_guard_reset = false;
 	guide_latched_off = true;
 	guide_decided = true;
 	aw_plugin_log("guide: instant disable (%s), thunks restored, off until reboot",
@@ -4607,15 +5629,18 @@ static void guide_poll(void)
 {
 	if (guide_latched_off)
 		return; /* zero guide file I/O after off latch */
-	uint32_t throttle = (guide_panel_ready &&
-			     guide_panel.page != AT_GUIDE_PANEL_CLOSED) ?
-				    50u : 250u;
+	uint32_t throttle = ((guide_panel_ready &&
+			     guide_panel.page != AT_GUIDE_PANEL_CLOSED) ||
+			    (guide_decided && guide_ui_active)) ?
+			    50u : 250u;
 	if (guide_last_poll_ms && g_ms - guide_last_poll_ms < throttle)
 		return;
 	uint32_t dt = guide_last_poll_ms ?
 			      g_ms - guide_last_poll_ms : 0;
 	guide_last_poll_ms = g_ms ? g_ms : 1;
 	if (!guide_panel_ready) {
+		at_guide_ui_tracker_init(&guide_ui_tracker);
+		at_guide_marker_init(&guide_markers);
 		at_guide_panel_init(&guide_panel);
 		at_guide_hit_ring_init(&guide_hit_ring);
 		at_guide_action_queue_init(&guide_action_queue);
@@ -4626,6 +5651,148 @@ static void guide_poll(void)
 	 * Guide-close tick. Refreshed on the plugin thread;
 	 * hooks only read the volatile. */
 	guide_ui_active = XamIsUIActive() != 0;
+	if (guide_panel_scene_live &&
+	    (!guide_panel_last_update_ms ||
+	     g_ms - guide_panel_last_update_ms >= 1000u)) {
+		guide_panel_last_update_ms = g_ms ? g_ms : 1;
+		guide_panel_update_text();
+	}
+	/* Probe v2 transitions + click markers (probe AND
+	 * row/panel: v8.5 row boot logged zero markers
+	 * because this was probe-only; v8.6 A/B-only markers
+	 * also stayed 0 over a 27 s Guide-open Settings
+	 * session, pad0 rc=0 buttons=0 at open): log
+	 * open/close and number ANY button edge with raw
+	 * pressed/current masks + pad while the Guide is
+	 * open, so Omar's known-order Settings clicks
+	 * (Preferences, Family Settings, System Settings,
+	 * back out each; never Turn Off) can be attributed.
+	 * Bounded: 128 transition lines, AT_GUIDE_MARKER_MAX
+	 * markers, cap line once. */
+	if (guide_decided && guide_mode != AT_GUIDE_OFF) {
+		uint32_t duration = 0;
+		AtGuideUiEvent ev = at_guide_ui_tracker_update(
+			&guide_ui_tracker, guide_ui_active, g_ms,
+			&duration);
+		if (ev != AT_GUIDE_UI_NONE &&
+		    guide_transition_logs < 128u) {
+			guide_transition_logs++;
+			aw_plugin_log("guide: probe ui %s ms=%u opens=%u closes=%u duration_ms=%u markers=%u",
+				      ev == AT_GUIDE_UI_OPENED ?
+					      "opened" : "closed",
+				      (unsigned)g_ms,
+				      (unsigned)guide_ui_tracker.opens,
+				      (unsigned)guide_ui_tracker.closes,
+				      (unsigned)duration,
+				      (unsigned)guide_markers.seq);
+			if (ev == AT_GUIDE_UI_OPENED &&
+			    guide_mode == AT_GUIDE_XUI &&
+			    guide_xui_dumps < AT_GUIDE_XUI_MAX_DUMPS) {
+				/* v8.9: dump at +0.5 s (Guide home)
+				 * and +6.5 s (Settings scene built
+				 * after Omar navigates), capped. */
+				guide_xui_due_ms[0] = g_ms +
+					AT_GUIDE_XUI_FIRST_DELAY_MS;
+				guide_xui_due_ms[1] = g_ms +
+					AT_GUIDE_XUI_SECOND_DELAY_MS;
+				aw_plugin_log("guide: xui dumps scheduled opens=%u dumps_done=%u first_in_ms=%u second_in_ms=%u patch=none",
+					      (unsigned)guide_ui_tracker
+						      .opens,
+					      (unsigned)guide_xui_dumps,
+					      (unsigned)
+						      AT_GUIDE_XUI_FIRST_DELAY_MS,
+					      (unsigned)
+						      AT_GUIDE_XUI_SECOND_DELAY_MS);
+			}
+			if (ev == AT_GUIDE_UI_CLOSED) {
+				guide_xui_due_ms[0] = 0;
+				guide_xui_due_ms[1] = 0;
+				/* Exercised only on a real Guide
+				 * session: v8.19 auto-closed in
+				 * ~750 ms (malformed scene) yet
+				 * marked exercised and cleared
+				 * the risky marker. Require >=3 s. */
+				if ((guide_mode == AT_GUIDE_XUI_COPY ||
+				     guide_mode == AT_GUIDE_XUI_ROW) &&
+				    guide_patched && duration >= 3000u)
+					guide_mark_exercised(
+						"guide-open-close-xuiz-copy");
+				else if ((guide_mode == AT_GUIDE_XUI_COPY ||
+					  guide_mode == AT_GUIDE_XUI_ROW) &&
+					 guide_patched)
+					aw_plugin_log("guide: short close duration_ms=%u not exercised (auto-close suspect)", (unsigned)duration);
+			}
+			if (ev == AT_GUIDE_UI_OPENED)
+				for (uint32_t pad = 0; pad < 4; pad++) {
+					INPUT_STATE in;
+					memset(&in, 0, sizeof in);
+					uint32_t rc = XamInputGetState(
+						pad, 0, &in);
+					aw_plugin_log("guide: probe pad=%u rc=%u buttons=0x%04X",
+						      (unsigned)pad,
+						      (unsigned)rc,
+						      (unsigned)in.gamepad
+							      .buttons);
+				}
+		}
+		if (guide_ui_active) {
+			for (uint32_t pad = 0; pad < 4; pad++) {
+				INPUT_STATE input;
+				memset(&input, 0, sizeof input);
+				if (XamInputGetState(pad, 0, &input) != 0)
+					continue;
+				uint16_t pressed =
+					at_guide_input_edges(
+						&guide_marker_edges[pad],
+						pad,
+						input.gamepad.buttons);
+				if (pressed) {
+					AtGuideMarker m;
+					if (at_guide_marker_next_ex(
+						    &guide_markers, pad,
+						    pressed,
+						    input.gamepad.buttons,
+						    g_ms, true, &m))
+						aw_plugin_log("guide: probe marker seq=%u pad=%u pressed=0x%04X buttons=0x%04X button=%s ms=%u ui_active=1 opens=%u",
+							      (unsigned)m.seq,
+							      (unsigned)m.pad,
+							      (unsigned)m.pressed,
+							      (unsigned)m.buttons,
+							      m.button == AT_GUIDE_BTN_A ?
+								      "A" :
+							      m.button == AT_GUIDE_BTN_B ?
+								      "B" : "other",
+							      (unsigned)m.ms,
+							      (unsigned)guide_ui_tracker
+								      .opens);
+					else if (guide_markers.dropped == 1)
+						aw_plugin_log("guide: probe markers capped at %u, further presses unlogged",
+							      (unsigned)AT_GUIDE_MARKER_MAX);
+				}
+				/* all pads, any edge: markers=0 on
+				 * 2026-12-23 A/B clicks; first-pad and
+				 * A/B-only assumptions unproven */
+			}
+		}
+	}
+	/* v8.16: xam bulk dump auto on boot, no Guide open. */
+	if (guide_decided && guide_mode == AT_GUIDE_XUI &&
+	    g_ms >= 15000u)
+		guide_xam_bulk_step();
+	/* v8.9 xui scheduled dumps (read-only). */
+	if (guide_decided && guide_mode == AT_GUIDE_XUI) {
+		for (uint32_t i = 0; i < 2; i++) {
+			if (at_guide_xui_dump_due(guide_xui_dumps,
+						  guide_ui_active,
+						  g_ms,
+						  guide_xui_due_ms[i])) {
+				guide_xui_due_ms[i] = 0;
+				guide_xui_dump(i == 0 ?
+					"guide-open+0.5s" :
+					"guide-open+6.5s-settings");
+			}
+		}
+	}
 	/* Title stability (never patch during a transition) and
 	 * panel title-switch guard. */
 	HANDLE title = 0;
@@ -4660,9 +5827,9 @@ static void guide_poll(void)
 			return;
 		}
 		flag[n] = '\0';
-		bool valid = false;
-		AtGuideMode requested =
-			at_guide_parse_mode(flag, n, &valid);
+		bool valid = false, guard_reset = false;
+		AtGuideMode requested = at_guide_parse_mode_ex(
+			flag, n, &valid, &guard_reset);
 		if (!valid || requested == AT_GUIDE_OFF) {
 			aw_plugin_log("guide: %s present content invalid/off, guide off this boot (latched, zero guide I/O)",
 				      AT_GUIDE_FLAG_NAME);
@@ -4670,29 +5837,42 @@ static void guide_poll(void)
 			return;
 		}
 		if (ui_safe_mode || g_ns_safe_mode) {
-			aw_plugin_log("guide: %s mode=%s refused reason=safe-mode, guide off this boot",
+			/* guard reset never overrides safe mode. */
+			aw_plugin_log("guide: %s mode=%s guard_reset=%u refused reason=safe-mode, guide off this boot",
 				      AT_GUIDE_FLAG_NAME,
-				      at_guide_mode_name(requested));
+				      at_guide_mode_name(requested),
+				      (unsigned)guard_reset);
 			guide_latched_off = true;
 			breadcrumb_ex("guide safe-mode off - see log",
 				      true);
 			return;
 		}
-		/* Boot guard: multi-dir OR-merge, fail-closed. */
+		/* Boot guard: multi-dir OR-merge, fail-closed.
+		 * guard reset does not rescue a malformed guard. */
 		if (!guide_guard_load()) {
 			guide_latched_off = true;
 			breadcrumb_ex("guide guard malformed - see log",
 				      true);
 			return;
 		}
-		AtGuideBootDecision d =
-			at_guide_boot_decide(&guide_guard, requested);
-		if (d.strike_added && !guide_guard_persist())
-			aw_plugin_log("guide: strike persist failed (single attempt); in-memory downgrade still applies this boot");
+		uint32_t pre_strikes = guide_guard.strikes;
+		uint32_t pre_blacklist = guide_guard.blacklist_mask;
+		uint32_t pre_risky = guide_guard.risky_mode;
+		AtGuideBootDecision d = at_guide_boot_decide_ex(
+			&guide_guard, requested, guard_reset);
+		bool guard_persisted = true;
+		if (d.strike_added || d.guard_reset_applied) {
+			guard_persisted = guide_guard_persist();
+			if (!guard_persisted)
+				aw_plugin_log("guide: guard persist failed (single attempt) strike_added=%u guard_reset=%u; in-memory decision still applies this boot",
+					      (unsigned)d.strike_added,
+					      (unsigned)d.guard_reset_applied);
+		}
 		guide_requested_mode = requested;
+		guide_requested_guard_reset = guard_reset;
 		guide_mode = d.effective;
 		guide_enabled_ms = g_ms;
-		aw_plugin_log("guide: %s mode requested=%s effective=%s strikes=%u blacklist=0x%X strike_added=%u strike_exercised=%u safe_mode=%u suppress_signature=%s ui_status=%s",
+		aw_plugin_log("guide: %s mode requested=%s effective=%s strikes=%u blacklist=0x%X strike_added=%u strike_exercised=%u safe_mode=%u guard_reset=%u guard_persisted=%u suppress_signature=%s ui_status=%s",
 			      AT_GUIDE_FLAG_NAME,
 			      at_guide_mode_name(requested),
 			      at_guide_mode_name(guide_mode),
@@ -4701,10 +5881,53 @@ static void guide_poll(void)
 			      (unsigned)d.strike_added,
 			      (unsigned)d.strike_exercised,
 			      (unsigned)d.safe_mode,
+			      (unsigned)d.guard_reset_applied,
+			      (unsigned)guard_persisted,
 			      at_guide_default_signature()->pinned ?
 				      "pinned" : "unpinned",
 			      ui_have_prev ? "publishing" :
 					     "not-yet-check-anytether_ui.txt");
+		if (d.guard_reset_applied) {
+			/* One-time: only after the cleared guard
+			 * persisted, rewrite flag row-reset -> row
+			 * (xui-row-reset -> xui-row) so later boots
+			 * cannot re-apply it. On
+			 * any failure the token stays (next boot
+			 * retries the reset) and the 1 Hz exact
+			 * compare still matches it this boot. */
+			bool flag_rewritten = false;
+			/* Persist reload OR-merges other dirs: a
+			 * stale copy that failed overwrite can
+			 * resurrect blacklist/strikes in memory.
+			 * Only consume the token when the clear
+			 * actually stuck; otherwise it stays for
+			 * a next-boot retry (install will refuse
+			 * begin-risky this boot, safe). */
+			const char *plain = requested ==
+				AT_GUIDE_XUI_ROW ? "xui-row\n" :
+				"row\n";
+			uint32_t plain_len = requested ==
+				AT_GUIDE_XUI_ROW ? 8u : 4u;
+			if (guard_persisted &&
+			    guide_guard.strikes == 0 &&
+			    guide_guard.blacklist_mask == 0 &&
+			    aw_write_file_home_once(
+				    AT_GUIDE_FLAG_NAME, plain,
+				    plain_len)) {
+				flag_rewritten = true;
+				guide_requested_guard_reset = false;
+			}
+			aw_plugin_log("guide: guard reset applied source=flag-%s-reset mode=%s pre_strikes=%u pre_blacklist=0x%X pre_risky=%u post_strikes=%u post_blacklist=0x%X guard_persisted=%u flag_rewritten=%u",
+				      at_guide_mode_name(requested),
+				      at_guide_mode_name(requested),
+				      (unsigned)pre_strikes,
+				      (unsigned)pre_blacklist,
+				      (unsigned)pre_risky,
+				      (unsigned)guide_guard.strikes,
+				      (unsigned)guide_guard.blacklist_mask,
+				      (unsigned)guard_persisted,
+				      (unsigned)flag_rewritten);
+		}
 		if (guide_mode == AT_GUIDE_OFF) {
 			guide_latched_off = true;
 			breadcrumb_ex("guide blacklisted/safe - see log",
@@ -4720,15 +5943,19 @@ static void guide_poll(void)
 		static char flag[64];
 		uint32_t n = aw_read_file_home(AT_GUIDE_FLAG_NAME,
 					       flag, sizeof flag - 1);
-		bool valid = false;
-		AtGuideMode now = n ? at_guide_parse_mode(flag, n,
-							  &valid) :
+		bool valid = false, now_reset = false;
+		AtGuideMode now = n ? at_guide_parse_mode_ex(
+					      flag, n, &valid,
+					      &now_reset) :
 				      AT_GUIDE_OFF;
 		/* Compare vs REQUESTED, not effective (P1):
 		 * a downgraded boot's unchanged flag is not a
-		 * mode change. */
-		if (!n || !at_guide_flag_unchanged(
-			    guide_requested_mode, now, valid)) {
+		 * mode change. Row-reset bit compared exactly:
+		 * row <-> row-reset mid-boot disables. */
+		if (!n || !at_guide_flag_unchanged_ex(
+			    guide_requested_mode,
+			    guide_requested_guard_reset, now,
+			    now_reset, valid)) {
 			guide_disable_now(!n ? "flag deleted" :
 					  !valid ? "flag invalid" :
 						   "mode changed, reboot to apply");
@@ -4741,7 +5968,31 @@ static void guide_poll(void)
 	 * definitive, including zero/refused sites. Row/panel
 	 * re-check the title-stable gate on every attempt, so
 	 * a retry can never patch during a transition. */
-	if (!guide_probe_done && g_ms >= guide_next_probe_ms &&
+	if ((guide_mode == AT_GUIDE_XUI_COPY ||
+	     guide_mode == AT_GUIDE_XUI_ROW) && !guide_probe_done &&
+	    g_ms >= guide_next_probe_ms &&
+	    at_guide_install_due(guide_mode, g_ms, guide_title_stable_ms,
+				 guide_title_seen != 0)) {
+		if (guide_ui_active) {
+			/* Never give up for the boot (v8.19
+			 * boot 2: Guide opened before install,
+			 * deferrals nearly exhausted, no row).
+			 * Retry until the Guide closes. */
+			guide_install_deferrals++;
+			guide_next_probe_ms = g_ms + 5000u;
+			if (guide_install_deferrals <= 12u ||
+			    guide_install_deferrals % 12u == 0u)
+				aw_plugin_log("guide: xuiz-copy deferred reason=guide-open deferral=%u patch=none",
+					      (unsigned)guide_install_deferrals);
+		} else if (guide_xuiz_install()) {
+			guide_probe_done = true;
+		} else {
+			guide_next_probe_ms = g_ms + AT_GUIDE_PROBE_RETRY_MS;
+		}
+	}
+	if (guide_mode != AT_GUIDE_XUI_COPY &&
+	    guide_mode != AT_GUIDE_XUI_ROW && !guide_probe_done &&
+	    g_ms >= guide_next_probe_ms &&
 	    at_guide_install_due(guide_mode, g_ms, guide_title_stable_ms,
 				 guide_title_seen != 0)) {
 		static AtGuideScan scan;
@@ -4761,6 +6012,7 @@ static void guide_poll(void)
 				      (unsigned)guide_probe_attempts,
 				      (unsigned)AT_GUIDE_PROBE_RETRY_MS);
 		} else if (ok && guide_mode != AT_GUIDE_PROBE &&
+			   guide_mode != AT_GUIDE_XUI &&
 			   guide_ui_active &&
 			   guide_install_deferrals < 12) {
 			/* Guide open (P1): defer patching until it
@@ -4776,8 +6028,10 @@ static void guide_poll(void)
 				      (unsigned)guide_install_deferrals);
 		} else {
 			guide_probe_done = true;
-			if (guide_mode == AT_GUIDE_PROBE) {
-				aw_plugin_log("guide: probe done mode=probe ok=%u attempts=%u patch=none (row/panel need flag content 2/3 + reboot)",
+			if (guide_mode == AT_GUIDE_PROBE ||
+			    guide_mode == AT_GUIDE_XUI) {
+				aw_plugin_log("guide: probe done mode=%s ok=%u attempts=%u patch=none (row/panel need flag content 2/3 + reboot; xui dumps run on Guide open)",
+					      at_guide_mode_name(guide_mode),
 					      (unsigned)ok,
 					      (unsigned)guide_probe_attempts);
 				breadcrumb_ex("guide probe done - see log", true);
@@ -4843,7 +6097,9 @@ static void guide_poll(void)
 			uint32_t idx = hit.ordinal ==
 					       AT_GUIDE_ORD_MSG_BOX ? 0 :
 				       hit.ordinal ==
-					       AT_GUIDE_ORD_UNKNOWN_745 ? 1 : 2;
+					       AT_GUIDE_ORD_UNKNOWN_745 ? 1 :
+				       hit.ordinal ==
+					       AT_GUIDE_ORD_WMC_FALLBACK ? 2 : 3;
 			if (guide_hits_logged[idx] < 8 ||
 			    guide_hits[idx] % 64 == 0) {
 				guide_hits_logged[idx]++;
@@ -4894,6 +6150,33 @@ static void guide_poll(void)
 							 guide_hit_ring.tail),
 					      (unsigned)guide_hit_ring.dropped);
 			}
+		}
+	}
+	/* Row summary every 10 s while patched: hit counters
+	 * + slot re-verify, so zero-hit boots are provable
+	 * (v8.5: patched_sites=2, zero hits, no summary). */
+	if (guide_patched) {
+		static uint32_t summary_ms;
+		if (!summary_ms || g_ms - summary_ms >= 10000u) {
+			summary_ms = g_ms ? g_ms : 1;
+			uint32_t slot745 = 0, slot421 = 0, slot420 = 0;
+			for (uint32_t i = 0; i < guide_patch_count; i++) {
+				if (!guide_patches[i].live || !guide_patches[i].slot)
+					continue;
+				uint32_t v = *(volatile uint32_t *)(uintptr_t)guide_patches[i].site;
+				if (guide_patches[i].ordinal == AT_GUIDE_ORD_UNKNOWN_745) slot745 = v;
+				if (guide_patches[i].ordinal == AT_GUIDE_ORD_WMC_FALLBACK) slot421 = v;
+				if (guide_patches[i].ordinal == AT_GUIDE_ORD_LAUNCH_TITLE) slot420 = v;
+			}
+			aw_plugin_log("guide: row summary ms=%u hits714=%u hits745=%u hits421=%u hits420=%u markers=%u opens=%u ui_active=%u slot745=0x%08X slot421=0x%08X slot420=0x%08X",
+				      (unsigned)g_ms, (unsigned)guide_hits[0],
+				      (unsigned)guide_hits[1], (unsigned)guide_hits[2],
+				      (unsigned)guide_hits[3],
+				      (unsigned)guide_markers.seq,
+				      (unsigned)guide_ui_tracker.opens,
+				      (unsigned)guide_ui_active,
+				      (unsigned)slot745, (unsigned)slot421,
+				      (unsigned)slot420);
 		}
 	}
 	if (guide_open_pending) {
@@ -5568,16 +6851,16 @@ static void netstack_tx_drain(void)
 	     !(g_ns_stage == 2 && ns_stageb_armed)))
 		return;
 	ns_nat_sync();
-	/* v7.1 fairness: prio budget 12/16 when bulk queued, FIFO
+	/* Fairness: prio budget 24/32 when bulk queued, FIFO
 	 * seq within class, LOCAL/DROP don't consume send budget
 	 * (bounded 64 iterations). */
 	{
 		bool bulk_q = false;
 		for (int q = 0; q < NS_TX_SLOTS && !bulk_q; q++)
 			if (ns_tx[q].state == 2 && !ns_tx[q].prio) bulk_q = true;
-		uint32_t prio_budget = at_ns_queue_prio_budget(16, bulk_q);
+		uint32_t prio_budget = at_ns_queue_prio_budget(AT_TX_DRAIN_BUDGET, bulk_q);
 		uint32_t prio_used = 0, sent = 0;
-	for (int iter = 0; iter < 64 && sent < 16; iter++) {
+	for (int iter = 0; iter < 96 && sent < AT_TX_DRAIN_BUDGET; iter++) {
 		/* Track 3 opt: one scan tracking the best (min
 		 * seq) slot of each class, instead of up to two
 		 * 64-slot scans per pick; slots are ~1.5 KB apart

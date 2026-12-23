@@ -75,10 +75,10 @@ typedef struct {
 	 * on the home LAN while plugin+gateway are on the
 	 * phone subnet, and one unlabelled "xbox/gateway"
 	 * pair read as one subnet. */
-	char phone_line2[64];  /* "xbox LAN 192.168.1.213" /
-				  "xbox phone 10.109.117.11" */
-	char phone_line3[64];  /* "plugin 10.109.117.113" */
-	char phone_line4[64];  /* "phone gw 10.109.117.223" */
+	char phone_line2[64];  /* "xbox LAN 192.168.1.50" /
+				  "xbox phone 10.20.30.11" */
+	char phone_line3[64];  /* "plugin 10.20.30.113" */
+	char phone_line4[64];  /* "phone gw 10.20.30.223" */
 	/* Download tile. */
 	char download_value[24]; /* "12.4 Mb/s" */
 	char download_sub[40];   /* "1.5 GB this session" */

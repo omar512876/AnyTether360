@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Guide -> Media row, pure logic (host-tested, no I/O). No Guide
-// extension API exists: repurpose a stock Media row by intercepting
-// hud.xex imports of xam ordinals 714/745/421. Flag-gated
+// Guide -> Settings entry, pure logic (host-tested, no I/O).
+// Omar retargeted Media -> Settings 2026-12-23. No Guide
+// extension API exists: repurpose a stock Settings entry by intercepting
+// hud.xex imports of xam ordinals 714/745/421/420. Flag-gated
 // (anytether_guide.txt, default OFF), boot-guarded, refuses to
 // patch anything it cannot attribute. Modes: 0/off nothing,
 // 1/probe read-only scan, 2/row intercept+log+always chain,
 // 3/panel suppress xam@421 only on a pinned signature (currently
-// unpinned, so panel logs+chains like row; 714/745 always chain).
+// unpinned, so panel logs+chains like row; 714/745/420 always
+// chain, log only). Flag token "row-reset" = row plus a
+// one-time explicit guard reset at boot (see boot guard).
+// 4/xui (v8.8) read-only hud XUI row-addition probe: dump
+// Settings-label strings/pointers/list candidates when the
+// Guide opens; never patches, never risky, not blacklisted
+// by row/panel strikes (Omar wants an EXTRA row below System
+// Settings named Tether360Manager, not an overwrite; the
+// configapp overwrite route was rejected and restored).
 #ifndef ANYTETHER_GUIDE_H
 #define ANYTETHER_GUIDE_H
 
@@ -73,16 +82,29 @@ typedef enum {
 	AT_GUIDE_OFF = 0,
 	AT_GUIDE_PROBE = 1,
 	AT_GUIDE_ROW = 2,
-	AT_GUIDE_PANEL = 3
+	AT_GUIDE_PANEL = 3,
+	AT_GUIDE_XUI = 4, /* read-only XUI probe, never patches */
+	AT_GUIDE_XUI_COPY = 5, /* identical-scene-copy patch-probe */
+	AT_GUIDE_XUI_ROW = 6 /* modified-scene row-add candidate:
+			      * clone btnSystemSettings segment as
+			      * btnTether360Manager below System
+			      * Settings. Risky, boot-guarded,
+			      * deploy only with Omar approval. */
 } AtGuideMode;
 
 /* Parse flag content: one token, case-insensitive, surrounding
  * whitespace ignored: "0"/"off", "1"/"probe", "2"/"row",
- * "3"/"panel". Anything else (including empty) is OFF with
- * *valid=false so the shell can log the bad content once.
- * valid may be NULL. */
+ * "3"/"panel", "4"/"xui", "5"/"xui-copy", "6"/"xui-row", plus "row-reset" / "xui-row-reset" (ROW / XUI_ROW +
+ * *guard_reset=true in
+ * the _ex form: explicit Nor/Omar FTP-set one-time guard
+ * reset, applied only at the boot decision). No other
+ * *-reset token exists. Anything else (including empty) is
+ * OFF with *valid=false so the shell can log the bad content
+ * once. valid / guard_reset may be NULL. */
 AtGuideMode at_guide_parse_mode(const char *buf, uint32_t len,
 				bool *valid);
+AtGuideMode at_guide_parse_mode_ex(const char *buf, uint32_t len,
+				   bool *valid, bool *guard_reset);
 const char *at_guide_mode_name(AtGuideMode mode);
 
 /* ---- boot guard: strikes + freeze blacklist, persisted ----
@@ -108,7 +130,9 @@ const char *at_guide_mode_name(AtGuideMode mode);
  * every mode above it (panel depends on row; a row freeze
  * must not be retried as panel), whether or not it was
  * exercised. The blacklist persists across stable clears:
- * only editing/deleting the guard file lifts it. Copies in
+ * only editing/deleting the guard file, or the explicit
+ * "row-reset" / "xui-row-reset" flag token at boot,
+ * lifts it. Copies in
  * several dirs OR-merge (blacklist), so a stale copy can
  * never resurrect a blacklisted mode. */
 typedef struct {
@@ -136,6 +160,7 @@ typedef struct {
 	bool strike_exercised; /* ...and it had been exercised */
 	bool downgraded;       /* blacklist/safe-mode lowered it */
 	bool safe_mode;	       /* strikes >= AT_GUIDE_MAX_STRIKES */
+	bool guard_reset_applied; /* reset token cleared guard */
 } AtGuideBootDecision;
 
 /* Consume a leftover risky marker into strikes+blacklist
@@ -145,6 +170,18 @@ typedef struct {
  * keeping diagnostics available after a freeze. */
 AtGuideBootDecision at_guide_boot_decide(AtGuideGuard *g,
 					 AtGuideMode requested);
+/* As above, plus the explicit one-time guard reset: only
+ * honoured when requested == ROW ("row-reset") or
+ * XUI_ROW ("xui-row-reset"); effective = requested.
+ * A leftover risky marker is still consumed and reported
+ * (strike_added/strike_exercised) first; then strikes and
+ * blacklist are cleared, safe mode lifted, effective = ROW.
+ * Plain row (guard_reset=false) is unchanged. The shell
+ * persists the cleared guard and rewrites the flag to plain
+ * "row" so the reset cannot re-apply on later boots. */
+AtGuideBootDecision at_guide_boot_decide_ex(AtGuideGuard *g,
+					    AtGuideMode requested,
+					    bool guard_reset);
 /* Mark the risky phase for a patch at this mode (probe is
  * read-only and never risky); clears that mode's exercised
  * bit so a previous boot's exercise cannot clear this one.
@@ -186,7 +223,7 @@ bool at_guide_probe_should_retry(uint32_t attempts_done);
  * import), or target anywhere else (foreign: already hooked
  * by PeerSlop/another plugin, ordinal unattributable).
  * Slot words equal to a watched address are counted too. */
-#define AT_GUIDE_WATCH_COUNT 3u /* 714, 745, 421 */
+#define AT_GUIDE_WATCH_COUNT 4u /* 714, 745, 421, 420 (idx 0..3) */
 #define AT_GUIDE_MAX_SITES 4u	/* patchable sites per ordinal */
 #define AT_GUIDE_MAX_FOREIGN 8u /* foreign sites kept for log */
 
@@ -201,6 +238,12 @@ typedef struct {
 	uint32_t site_count[AT_GUIDE_WATCH_COUNT];
 	uint32_t site_overflow[AT_GUIDE_WATCH_COUNT]; /* >MAX seen */
 	uint32_t slot_count[AT_GUIDE_WATCH_COUNT];
+	/* Slot sites kept (first AT_GUIDE_MAX_SITES) so the
+	 * shell can patch a unique import-slot pointer when
+	 * no thunk exists (probe v2 evidence 2026-12-23:
+	 * hud IAT at hud+0x400, 745/421 unique slots). */
+	AtGuideSite slot_sites[AT_GUIDE_WATCH_COUNT]
+			      [AT_GUIDE_MAX_SITES];
 	AtGuideSite foreign[AT_GUIDE_MAX_FOREIGN];
 	uint32_t foreign_count; /* kept (<= MAX) */
 	uint32_t foreign_total; /* all foreign thunk sites */
@@ -232,6 +275,15 @@ void at_guide_scan_image(const uint32_t *words, uint32_t word_count,
  * Overflow refuses the ordinal outright (P1): patching a
  * subset of sites would leave unhooked paths inconsistent. */
 bool at_guide_scan_patchable(const AtGuideScan *scan, uint32_t idx);
+/* Slot-patchable = exactly one slot word == stock, inside
+ * the hud import-table region [hud+0x400, hud+0x800)
+ * proven by the 2026-12-23 probe dump (230 contiguous
+ * slots, 180 ordinal-matched, no duplicates). A unique
+ * data word elsewhere never qualifies. */
+#define AT_GUIDE_IAT_LO 0x400u
+#define AT_GUIDE_IAT_HI 0x800u
+bool at_guide_scan_slot_patchable(const AtGuideScan *scan,
+				  uint32_t idx);
 
 /* ---- chaining decision (P0-2) ----
  * FOREIGN chaining is allowed ONLY with import-directory
@@ -304,7 +356,7 @@ typedef struct {
 	 * into a panel that cannot draw (overlay backend
 	 * unproven, overlay_draw_ok=0) or cannot swallow
 	 * input (no input hook; A would double-act in the
-	 * Guide/title) strands the user on a dead Media row.
+	 * Guide/title) strands the user on a dead Settings entry.
 	 * Both must be true before any suppress, however
 	 * pinned the signature is. */
 	bool overlay_ready;
@@ -369,6 +421,13 @@ bool at_guide_branch_word(uint32_t site, uint32_t target,
  * still disables; nothing here can escalate. */
 bool at_guide_flag_unchanged(AtGuideMode requested, AtGuideMode now,
 			     bool valid);
+/* _ex also compares the row-reset bit exactly: editing
+ * row <-> row-reset mid-boot is a change (disable), never
+ * a silent arm/disarm of the reset. */
+bool at_guide_flag_unchanged_ex(AtGuideMode requested,
+				bool requested_reset,
+				AtGuideMode now, bool now_reset,
+				bool valid);
 
 /* Hit-ring drain cap per poll (P1): logging + exercised
  * marking per hit must not let a burst (ring 16, refilled
@@ -614,5 +673,474 @@ uint32_t at_guide_build_draw_ex(const AtGuidePanel *p,
 				AtUiFreshnessView view,
 				uint32_t age_ms, const char *notice,
 				AtGuideDrawCmd *out, uint32_t cap);
+
+/* ---- Settings entry target (Omar, 2026-12-23) ----
+ * Guide -> Settings shows, in order: Preferences, Family
+ * Settings, System Settings, Turn Off Console (screenshot
+ * evidence 2026-12-23). Only Family Settings is a repurpose
+ * candidate: Preferences is the everyday entry, System
+ * Settings is essential (and the DashLaunch configapp
+ * hijack target), Turn Off Console must never be touched.
+ * Family Settings is rarely used on a homebrew console, but
+ * it is still a real settings page: suppressing it requires
+ * a pinned click signature AND a documented fallback that
+ * restores stock behaviour (flag off / instant disable).
+ * Until the probe/row logs pin which ordinal+caller+args a
+ * Family Settings click produces, this stays inert: the
+ * decision below refuses every entry. */
+typedef enum {
+	AT_GUIDE_SETTINGS_PREFERENCES = 0,
+	AT_GUIDE_SETTINGS_FAMILY = 1,
+	AT_GUIDE_SETTINGS_SYSTEM = 2,
+	AT_GUIDE_SETTINGS_TURN_OFF = 3
+} AtGuideSettingsEntry;
+
+bool at_guide_settings_repurpose_ok(AtGuideSettingsEntry entry,
+				    bool signature_pinned,
+				    bool fallback_available);
+const char *at_guide_settings_entry_name(AtGuideSettingsEntry entry);
+
+/* ---- extended read-only probe (2026-12-23, probe v2) ----
+ * First probe evidence: hud thunk scan found 0 sites for
+ * 714/745/421, chain=stock, patch=none. hud may reach xam
+ * through import slots (plain pointer words) or a path the
+ * thunk pattern cannot see, so probe v2 dumps every hud
+ * word whose value points into the xam image (import-slot
+ * candidates), annotating the ordinal when the value
+ * matches a resolved xam ordinal address. Still read-only,
+ * patch=none, bounded: kept slots and log lines are capped,
+ * totals/overflow are counted honestly. A slot candidate is
+ * evidence, not attribution proof: data pointers into xam
+ * match too, and nothing here authorises patching. */
+#define AT_GUIDE_SLOT_MAX 256u /* kept/logged slot candidates */
+#define AT_GUIDE_ORDINAL_TABLE_MAX 1024u /* resolved xam ordinals */
+
+typedef struct {
+	uint32_t ordinal;
+	uint32_t addr; /* resolved stock address, 0 = unresolved */
+} AtGuideOrdinalAddr;
+
+typedef struct {
+	uint32_t offset;  /* byte offset in the hud image */
+	uint32_t value;	  /* word read: pointer into xam */
+	uint32_t ordinal; /* matched xam ordinal, 0 = unknown */
+} AtGuideSlot;
+
+typedef struct {
+	AtGuideSlot slots[AT_GUIDE_SLOT_MAX];
+	uint32_t kept;	  /* <= AT_GUIDE_SLOT_MAX */
+	uint32_t total;	  /* all xam-pointing words seen */
+	uint32_t overflow; /* total - kept */
+	uint32_t matched; /* kept slots with a known ordinal */
+} AtGuideSlotDump;
+
+/* First table entry with addr == value wins (shell builds
+ * the table in ascending ordinal order, so aliases resolve
+ * to the lowest ordinal). 0 when value is 0 or unmatched. */
+uint32_t at_guide_ordinal_for_addr(const AtGuideOrdinalAddr *table,
+				   uint32_t table_count, uint32_t addr);
+
+/* Scan words for values inside [xam_base, xam_base+xam_size).
+ * xam_size 0 or NULL inputs = empty dump. Counts saturate. */
+void at_guide_scan_slots(const uint32_t *words, uint32_t word_count,
+			 uint32_t xam_base, uint32_t xam_size,
+			 const AtGuideOrdinalAddr *table,
+			 uint32_t table_count, AtGuideSlotDump *out);
+
+/* Guide open/close transitions, read-only: the shell polls
+ * XamIsUIActive and feeds this tracker; events are logged
+ * with timestamps so Omar's Settings clicks can be aligned
+ * with slot/ordinal evidence. First sample seeds silently. */
+typedef enum {
+	AT_GUIDE_UI_NONE = 0,
+	AT_GUIDE_UI_OPENED,
+	AT_GUIDE_UI_CLOSED
+} AtGuideUiEvent;
+
+typedef struct {
+	bool seeded;
+	bool active;
+	uint32_t opens;
+	uint32_t closes;
+	uint32_t last_change_ms;
+	uint32_t open_since_ms;
+} AtGuideUiTracker;
+
+void at_guide_ui_tracker_init(AtGuideUiTracker *t);
+/* Feed one sample. On CLOSED, *duration_ms (may be NULL)
+ * is how long the Guide was open (wrap-safe). */
+AtGuideUiEvent at_guide_ui_tracker_update(AtGuideUiTracker *t,
+					  bool active, uint32_t now_ms,
+					  uint32_t *duration_ms);
+
+/* Click-attribution markers: the shell logs a numbered
+ * marker for ANY button edge (raw pressed mask + raw
+ * current buttons mask + pad) while the Guide is open, in
+ * probe/row/panel. A/B-only markers captured nothing on
+ * 2026-12-23 (markers=0, pad0 rc=0 buttons=0 at open), so
+ * DPad/Start/Back/etc. edges are evidence too. Omar clicks
+ * in a known order (Preferences, Family Settings, System
+ * Settings; back out each time). Bounded per boot.
+ * Triggers/sticks are not button bits and never marker. */
+#define AT_GUIDE_MARKER_MAX 64u
+
+typedef struct {
+	uint32_t seq;	 /* 1-based marker number */
+	uint32_t button; /* A/B when in pressed, else NONE */
+	uint32_t pad;	 /* pad index the edge came from */
+	uint32_t pressed; /* raw edge mask (INPUT_GAMEPAD bits) */
+	uint32_t buttons; /* raw current buttons mask */
+	uint32_t ms;
+	bool ui_active;
+} AtGuideMarker;
+
+typedef struct {
+	uint32_t seq;	  /* markers issued */
+	uint32_t dropped; /* presses past AT_GUIDE_MARKER_MAX */
+} AtGuideMarkerState;
+
+void at_guide_marker_init(AtGuideMarkerState *s);
+/* False (and dropped++) once the boot cap is reached.
+ * _ex takes the raw edge/current masks; button is derived
+ * (A wins over B when both edge together, else NONE). */
+bool at_guide_marker_next(AtGuideMarkerState *s, uint32_t button,
+			  uint32_t ms, bool ui_active,
+			  AtGuideMarker *out);
+bool at_guide_marker_next_ex(AtGuideMarkerState *s, uint32_t pad,
+			     uint32_t pressed, uint32_t buttons,
+			     uint32_t ms, bool ui_active,
+			     AtGuideMarker *out);
+
+
+/* ---- hud XUI row-addition probe (v8.8, read-only) ----
+ * Evidence: Settings entries (Preferences / Family Settings /
+ * System Settings / Turn Off Console) open internal hud XUI
+ * scenes; watched launch ordinals 714/745/421/420 got zero
+ * hits, markers zero, pads rc=1167 from plugin context.
+ * Omar's target is an EXTRA row below System Settings named
+ * Tether360Manager, not overwriting System Settings (the
+ * DashLaunch configapp route was rejected and restored).
+ * PeerSlop already adds a "Softmod Settings" row under
+ * Guide -> Settings (research file), so a row-addition
+ * mechanism exists on this console; where the Settings list
+ * lives is the unknown. This probe only reads hud memory
+ * when the Guide opens: label strings, pointers to them,
+ * and 4-consecutive-pointer list candidates. Nothing here
+ * authorises patching; a candidate is evidence, not proof.
+ * Known limits: labels may live in compressed/localised XUI
+ * resources or in heap outside the hud image, in which case
+ * this scan honestly finds few/none and the next step is a
+ * heap-side scan, not a patch. */
+#define AT_GUIDE_XUI_LABEL_COUNT 6u
+#define AT_GUIDE_XUI_STRING_MAX 96u  /* kept/logged string hits */
+#define AT_GUIDE_XUI_PTR_MAX 64u     /* kept/logged pointer hits */
+#define AT_GUIDE_XUI_ARRAY_MAX 32u   /* kept/logged list candidates */
+#define AT_GUIDE_XUI_CTX_WORDS 8u    /* context words per hit */
+#define AT_GUIDE_XUI_MAX_DUMPS 4u    /* dumps per boot, hard cap */
+#define AT_GUIDE_XUI_FIRST_DELAY_MS 500u  /* after Guide open */
+#define AT_GUIDE_XUI_SECOND_DELAY_MS 6500u /* Settings scene built */
+
+/* Label indices: 0 Preferences, 1 Family, 2 System,
+ * 3 Turn Off, 4 Settings, 5 Media. */
+const char *at_guide_xui_label(uint32_t label);
+
+typedef enum {
+	AT_GUIDE_XUI_ENC_ASCII = 0,
+	AT_GUIDE_XUI_ENC_UTF16BE = 1, /* PPC-native wide strings */
+	AT_GUIDE_XUI_ENC_UTF16LE = 2
+} AtGuideXuiEncoding;
+const char *at_guide_xui_encoding_name(AtGuideXuiEncoding enc);
+
+typedef struct {
+	uint32_t offset;   /* byte offset in the hud image */
+	uint32_t label;    /* label index above */
+	uint32_t encoding; /* AtGuideXuiEncoding */
+	uint32_t ctx_offset; /* byte offset of ctx[0] (aligned) */
+	uint32_t ctx[AT_GUIDE_XUI_CTX_WORDS]; /* BE words around hit */
+} AtGuideXuiString;
+
+typedef struct {
+	AtGuideXuiString hits[AT_GUIDE_XUI_STRING_MAX];
+	uint32_t kept;
+	uint32_t total;    /* all matches, kept or not */
+	uint32_t overflow; /* total - kept */
+	uint32_t per_label_total[AT_GUIDE_XUI_LABEL_COUNT];
+	uint32_t per_label_kept[AT_GUIDE_XUI_LABEL_COUNT];
+} AtGuideXuiStringDump;
+
+/* Scan raw image bytes for every label as ASCII, UTF-16BE
+ * and UTF-16LE (substring match; overlapping labels such as
+ * "System" inside "System Settings" both count). Context
+ * words are big-endian-assembled from the bytes so host and
+ * console logs agree. NULL/empty = empty dump. */
+void at_guide_xui_scan_strings(const uint8_t *bytes, uint32_t len,
+			       AtGuideXuiStringDump *out);
+
+typedef struct {
+	uint32_t offset;       /* byte offset of the pointer word */
+	uint32_t value;        /* word read == hud_base+string_offset */
+	uint32_t label;
+	uint32_t string_offset;
+	uint32_t ctx_offset;
+	uint32_t ctx[AT_GUIDE_XUI_CTX_WORDS];
+} AtGuideXuiPtr;
+
+typedef struct {
+	AtGuideXuiPtr hits[AT_GUIDE_XUI_PTR_MAX];
+	uint32_t kept;
+	uint32_t total;
+	uint32_t overflow;
+} AtGuideXuiPtrDump;
+
+/* Scan image words for exact pointers to a kept string hit
+ * (value == hud_base + hit.offset). Exact-start only: a
+ * pointer into the middle of a string is not counted. */
+void at_guide_xui_scan_pointers(const uint32_t *words,
+				uint32_t word_count,
+				uint32_t hud_base,
+				const AtGuideXuiStringDump *strings,
+				AtGuideXuiPtrDump *out);
+
+typedef struct {
+	uint32_t offset; /* byte offset of the first pointer */
+	uint32_t label[4];
+	uint32_t string_offset[4];
+	uint32_t distinct; /* distinct labels in the window */
+	uint32_t ctx_offset;
+	uint32_t ctx[AT_GUIDE_XUI_CTX_WORDS];
+} AtGuideXuiArray;
+
+typedef struct {
+	AtGuideXuiArray hits[AT_GUIDE_XUI_ARRAY_MAX];
+	uint32_t kept;
+	uint32_t total;
+	uint32_t overflow;
+} AtGuideXuiArrayDump;
+
+/* Scan for 4 consecutive words each pointing at a kept
+ * label string, with >=3 distinct labels (the Settings list
+ * shape; cuts repeated-pointer noise). Overlapping windows
+ * in a longer run each count. Candidate list structures
+ * only: the real list may store ids/hashes, not pointers. */
+void at_guide_xui_scan_arrays(const uint32_t *words,
+			      uint32_t word_count,
+			      uint32_t hud_base,
+			      const AtGuideXuiStringDump *strings,
+			      AtGuideXuiArrayDump *out);
+
+/* v8.9: Settings entry table region found in v8.8 dump:
+ * hud+0x1E00..0x2100 holds label + "Guide/Settings/<Entry>/"
+ * ASCII pairs (Preferences/Family/System/TurnOff...).
+ * Dump every printable ASCII string in the region and every
+ * image word pointing into it: that locates the table base,
+ * entry stride and any pointer array referencing entries. */
+#define AT_GUIDE_XUI_TABLE_OFF 0x1D80u
+#define AT_GUIDE_XUI_TABLE_LEN 0x480u
+#define AT_GUIDE_XUI_TABLE_STR_MAX 96u
+#define AT_GUIDE_XUI_TABLE_PTR_MAX 96u
+typedef struct {
+	uint32_t offset; /* byte offset of string start */
+	uint32_t len;    /* printable run length */
+	char text[64];   /* truncated, NUL-terminated */
+} AtGuideXuiTableString;
+typedef struct {
+	AtGuideXuiTableString hits[AT_GUIDE_XUI_TABLE_STR_MAX];
+	uint32_t kept, total, overflow;
+} AtGuideXuiTableStringDump;
+void at_guide_xui_scan_table_strings(const uint8_t *bytes,
+				     uint32_t len,
+				     AtGuideXuiTableStringDump *out);
+typedef struct {
+	uint32_t offset; /* byte offset of pointer word */
+	uint32_t value;  /* hud_base + target_offset */
+	uint32_t target_offset;
+	uint32_t ctx_offset;
+	uint32_t ctx[AT_GUIDE_XUI_CTX_WORDS];
+} AtGuideXuiTablePtr;
+typedef struct {
+	AtGuideXuiTablePtr hits[AT_GUIDE_XUI_TABLE_PTR_MAX];
+	uint32_t kept, total, overflow;
+} AtGuideXuiTablePtrDump;
+void at_guide_xui_scan_table_pointers(const uint32_t *words,
+				      uint32_t word_count,
+				      uint32_t hud_base,
+				      AtGuideXuiTablePtrDump *out);
+
+/* v8.10: v8.9 hardware dump proved the table region
+ * (hud+0x1D80..0x2200) holds 57 packed label/path strings
+ * and ZERO hud words point into it. Referencing code must
+ * build addresses with PPC lis+ori/addi immediates (or the
+ * strings are consumed via XUI resources). Scan hud words
+ * for lis rD,hud_hi followed within 4 instructions by
+ * ori/addi rD,rD,lo landing in the table region; also
+ * count bare lis sites. Sites are evidence, not proof. */
+#define AT_GUIDE_XUI_CODEREF_MAX 96u
+typedef struct {
+	uint32_t offset; /* byte offset of lis instruction */
+	uint32_t target_offset; /* table-region offset built */
+	uint32_t reg;
+	uint32_t kind; /* 0=ori 1=addi */
+	uint32_t ctx_offset;
+	uint32_t ctx[AT_GUIDE_XUI_CTX_WORDS];
+} AtGuideXuiCodeRef;
+typedef struct {
+	AtGuideXuiCodeRef hits[AT_GUIDE_XUI_CODEREF_MAX];
+	uint32_t kept, total, overflow, lis_sites;
+} AtGuideXuiCodeRefDump;
+void at_guide_xui_scan_code_refs(const uint32_t *words,
+				 uint32_t word_count,
+				 uint32_t hud_base,
+				 AtGuideXuiCodeRefDump *out);
+
+/* v8.11: v8.10 hardware coderef dump found exactly ONE
+ * reference into the table region: hud+0x10168, a
+ * string-by-index getter (cmpwi r3,33; default hud+0x2328;
+ * lbzx from byte table hud+0x1D98, index<<2). Dump that
+ * function + byte table and find its callers: scan PPC
+ * b/bl branch targets landing in a window around it, and
+ * lis+ori/addi refs into the wider 0x1C00..0x2800 range.
+ * Evidence only, patch=none. */
+#define AT_GUIDE_XUI_BRANCH_MAX 96u
+typedef struct {
+	uint32_t offset; /* byte offset of branch instruction */
+	uint32_t target_offset;
+	uint32_t link; /* 1 = bl, 0 = b */
+} AtGuideXuiBranchRef;
+typedef struct {
+	AtGuideXuiBranchRef hits[AT_GUIDE_XUI_BRANCH_MAX];
+	uint32_t kept, total, overflow;
+} AtGuideXuiBranchRefDump;
+void at_guide_xui_scan_branch_refs(const uint32_t *words,
+				   uint32_t word_count,
+				   uint32_t lo_off, uint32_t hi_off,
+				   AtGuideXuiBranchRefDump *out);
+void at_guide_xui_scan_code_refs_range(const uint32_t *words,
+				       uint32_t word_count,
+				       uint32_t hud_base,
+				       uint32_t lo_off, uint32_t hi_off,
+				       AtGuideXuiCodeRefDump *out);
+
+/* v8.12: v8.11 dump decoded the getter: idx<=33, byte
+ * table hud+0x1D98 is identity*7, stub table hud+0x101A0,
+ * 34 stubs of 7 words; each stub lis/addi-loads three
+ * hud-relative string offsets (words 3,4,5) then bl.
+ * Extract those offsets; 0 = not an addi word. */
+#define AT_GUIDE_XUI_STUB_OFF 0x101A0u
+#define AT_GUIDE_XUI_STUB_COUNT 34u
+#define AT_GUIDE_XUI_STUB_WORDS 7u
+bool at_guide_xui_stub_targets(const uint32_t *words,
+			       uint32_t word_count,
+			       uint32_t stub_index,
+			       uint32_t out_off[3]);
+
+/* v8.13: v8.12 stub dump maps index 17 = System
+ * Settings (stub17 targets 0x20EC SettingsTab, 0x202C
+ * "System Settings"), 16 Family, 15 Preferences, 14
+ * Notifications, 18 Account Management, 19 Turn Off.
+ * No getter caller loads li r3,14..18 directly, so the
+ * Settings list is built by a loop/table elsewhere.
+ * Scan for li r3,imm (0x38600000|imm) sites. */
+#define AT_GUIDE_XUI_LI_MAX 64u
+typedef struct { uint32_t offset; uint32_t imm; } AtGuideXuiLiRef;
+typedef struct {
+	AtGuideXuiLiRef hits[AT_GUIDE_XUI_LI_MAX];
+	uint32_t kept, total, overflow;
+} AtGuideXuiLiDump;
+void at_guide_xui_scan_li_r3(const uint32_t *words,
+			     uint32_t word_count,
+			     uint32_t lo_imm, uint32_t hi_imm,
+			     AtGuideXuiLiDump *out);
+
+/* Dump scheduling gate: due time reached, Guide still open,
+ * per-boot cap not exhausted. due_ms 0 = nothing scheduled. */
+bool at_guide_xui_dump_due(uint32_t dumps_done, bool guide_open,
+			   uint32_t now_ms, uint32_t due_ms);
+
+/* Known xam ordinal names, clean-room from the open xsdk
+ * imports list (59 names) plus 656 XNotifyQueueUI and the
+ * 421 unknown-wmc-fallback label from prior research.
+ * NULL = not identified; never guess a name in code. The
+ * hud IAT dump (hud+0x400..0x7A4, 230 slots, 180 matched)
+ * is mostly unidentified ordinals: no XUI/scene/list name
+ * is known for any of them, which is itself the finding. */
+const char *at_guide_ordinal_known_name(uint32_t ordinal);
+
+
+/* ---- XUIZ archive entry lookup (pure, host-tested) ----
+ * hud embeds a XUIZ archive (proven hud+0x20000, 17559):
+ * header magic "XUIZ", u32be version=3, u32be total,
+ * u32be 0, u32be name_table_len, u16be entry_count, then
+ * entries [u32be size][u32be offset][u8 name_len][name][00];
+ * scene data base = archive + 0x16 + name_table_len, entry
+ * data at base + offset. All fields big-endian. The parser
+ * validates header, entry bounds and cumulative offsets;
+ * anything unexpected refuses (false), never guesses. */
+#define AT_GUIDE_XUIZ_ARCHIVE_OFF 0x20000u
+#define AT_GUIDE_XUIZ_HEADER_LEN 0x16u
+typedef struct {
+	uint32_t entry_off; /* entry start, archive-relative */
+	uint32_t size;
+	uint32_t offset;    /* data offset from data base */
+	uint32_t data_off;  /* archive-relative data start */
+} AtGuideXuizEntry;
+/* Find name in archive bytes [0,len). False on any
+ * malformation or absence; *out untouched on false. */
+bool at_guide_xuiz_find(const uint8_t *arc, uint32_t len,
+			const char *name, AtGuideXuizEntry *out);
+/* Offset value that makes the loader read buffer_addr
+ * instead: buffer_addr - (hud_base + archive_off +
+ * header + name_table_len). False when the buffer is not
+ * after the data base (offset must stay positive). */
+bool at_guide_xuiz_offset_for_buffer(uint32_t hud_base,
+				     uint32_t archive_off,
+				     uint32_t name_table_len,
+				     uint32_t buffer_addr,
+				     uint32_t *out_offset);
+/* Read name_table_len from a validated header; 0 = invalid. */
+uint32_t at_guide_xuiz_name_table_len(const uint8_t *arc,
+				      uint32_t len);
+
+/* In-Guide panel (v8.23, Omar correction): no external
+ * .xex launch. Clone is GuideMainSceneNavButton with
+ * MainScenePressPath SmartGlassInfo.xur (like
+ * Preferences -> Options.xur); that scene entry is
+ * replaced by our panel buffer (SmartGlassInfo clone:
+ * heading + two text labels + OK/back), texts updated
+ * in place from plugin status. B/OK returns to Settings.
+ * System Settings (DashCommand 47) stays stock. */
+#define AT_GUIDE_PANEL_SCENE_NAME "SmartGlassInfo.xur"
+#define AT_GUIDE_PANEL_SCENE_SIZE 0x560u
+
+/* Build a modified Settings scene: clone the pinned
+ * btnSystemSettings DATA segment as btnTether360Manager
+ * "Tether360Manager" directly below System Settings.
+ * Scenes without btnSystemSettings (Server) copy identical
+ * with *added=false. Refuses unknown scene sizes/segments.
+ * Clone opens the in-Guide panel scene; System Settings
+ * and configapp are untouched. */
+bool at_guide_xuib_add_tether_row(const uint8_t *scene,
+				  uint32_t len, uint8_t *out,
+				  uint32_t cap, uint32_t *out_len,
+				  bool *added);
+
+/* Brand the in-Guide panel host scene (v8.24): exact STRN
+ * replacements heading "Xbox SmartGlass" -> "Tether360",
+ * imgSmartGlass path -> stock network icon, imgTitle path
+ * kept (shell patches that xam sharedres entry to the
+ * whole Tether360 logo, box widened to 360x46 and
+ * centered); internal ids kept. Refuses unless all three
+ * exact strings are present, imgTitle VECT[4] is exactly
+ * (156,70,0) and FLOT[13]/[14] are exactly 160/33. */
+/* xam sharedres XUIZ archive (proven from xam CPU dump
+ * 2026-12-23, kernel 17559): archive at xam+0x5BD980,
+ * 152 entries; XboxSmartGlass_LogoTM.png size 0x5E5.
+ * Shell patches only that entry size+offset to the custom
+ * panel icon PNG in plugin memory; restore on flag off. */
+#define AT_GUIDE_XAM_SHAREDRES_ARCHIVE_OFF 0x5BD980u
+#define AT_GUIDE_PANEL_ICON_ENTRY_NAME "XboxSmartGlass_LogoTM.png"
+#define AT_GUIDE_PANEL_ICON_ENTRY_SIZE 0x5E5u
+bool at_guide_xuib_brand_panel(const uint8_t *scene,
+			       uint32_t len, uint8_t *out,
+			       uint32_t cap, uint32_t *out_len);
 
 #endif

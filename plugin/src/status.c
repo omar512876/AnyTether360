@@ -206,7 +206,7 @@ static const char *const reason_names[] = {
 	"forwarding_failed"
 };
 static const char *const cmd_names[] = {
-	"none", "reconnect", "forwarding_on", "forwarding_off"
+	"none", "reconnect", "forwarding_on", "forwarding_off", "reboot"
 };
 static const char *const cmd_result_names[] = {
 	"none", "ok", "ignored_stale", "rejected"

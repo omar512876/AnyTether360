@@ -809,6 +809,15 @@ static void test_commands(void)
 	CHECK(at_status_cmd_parse(buf, n, &p));
 	CHECK(p.cmd == AT_STATUS_CMD_FORWARDING_OFF);
 
+	req.cmd = AT_STATUS_CMD_REBOOT;
+	n = at_status_cmd_serialize(&req, buf, sizeof buf);
+	CHECK(n > 0);
+	CHECK(strstr(buf, "cmd=reboot\n") != NULL);
+	CHECK(at_status_cmd_parse(buf, n, &p));
+	CHECK(p.cmd == AT_STATUS_CMD_REBOOT);
+	CHECK(strcmp(at_status_cmd_name(AT_STATUS_CMD_REBOOT),
+		     "reboot") == 0);
+
 	/* NONE is not a writable command. */
 	req.cmd = AT_STATUS_CMD_NONE;
 	CHECK(at_status_cmd_serialize(&req, buf, sizeof buf) == 0);

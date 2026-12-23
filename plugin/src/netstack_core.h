@@ -297,6 +297,15 @@ uint32_t at_ns_linkstate_flowb(uint32_t a0, uint32_t orig_ret,
 /* v7.1 queue fairness: of a 16-frame drain budget, prio may use
  * at most 12 when bulk is queued (bulk always progresses). */
 uint32_t at_ns_queue_prio_budget(uint32_t budget, bool bulk_queued);
+/* v8.3 throughput: completion-wait step (us) by elapsed wait.
+ * Fine steps early (bulk completions land sub-ms), coarse
+ * later so long control timeouts do not busy-wait. Pure so
+ * the policy is host-tested; the shell owns the delay. */
+uint32_t at_wait_step_us(uint32_t elapsed_us);
+/* v8.3 TX drain budget per pump call (frames). Raised
+ * 16 -> 32 with the wait-step fix; prio reserve scales
+ * in at_ns_queue_prio_budget so bulk always progresses. */
+#define AT_TX_DRAIN_BUDGET 32u
 
 /* ---- v7.3 freshness / verified / registry pure helpers ---- */
 /* Recency, wrap-safe: seen && age <= window. Future stamps

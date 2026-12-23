@@ -23,12 +23,14 @@ static bool tok_eq(const char *buf, uint32_t len, const char *tok)
 	return i == len;
 }
 
-AtGuideMode at_guide_parse_mode(const char *buf, uint32_t len,
-				bool *valid)
+AtGuideMode at_guide_parse_mode_ex(const char *buf, uint32_t len,
+				   bool *valid, bool *guard_reset)
 {
 	uint32_t b = 0, e = len;
 	if (valid)
 		*valid = false;
+	if (guard_reset)
+		*guard_reset = false;
 	if (!buf)
 		return AT_GUIDE_OFF;
 	while (b < e && is_ws(buf[b]))
@@ -46,13 +48,43 @@ AtGuideMode at_guide_parse_mode(const char *buf, uint32_t len,
 		m = AT_GUIDE_PROBE;
 	else if (tok_eq(buf, len, "2") || tok_eq(buf, len, "row"))
 		m = AT_GUIDE_ROW;
+	else if (tok_eq(buf, len, "row-reset")) {
+		/* Explicit one-time guard reset (Nor/Omar
+		 * FTP-set only); no probe/panel-reset. */
+		m = AT_GUIDE_ROW;
+		if (guard_reset)
+			*guard_reset = true;
+	}
 	else if (tok_eq(buf, len, "3") || tok_eq(buf, len, "panel"))
 		m = AT_GUIDE_PANEL;
+	else if (tok_eq(buf, len, "4") || tok_eq(buf, len, "xui"))
+		m = AT_GUIDE_XUI;
+	else if (tok_eq(buf, len, "5") || tok_eq(buf, len, "xui-copy"))
+		m = AT_GUIDE_XUI_COPY;
+	else if (tok_eq(buf, len, "6") || tok_eq(buf, len, "xui-row"))
+		m = AT_GUIDE_XUI_ROW;
+	else if (tok_eq(buf, len, "xui-row-reset")) {
+		/* Explicit one-time guard reset for the
+		 * xui-row blacklist (v8.21); same rules as
+		 * row-reset: boot-latched, FTP-set only,
+		 * never overrides safe mode/malformed guard
+		 * (shell), flag rewritten to "xui-row" after
+		 * the cleared guard persists. */
+		m = AT_GUIDE_XUI_ROW;
+		if (guard_reset)
+			*guard_reset = true;
+	}
 	else
 		return AT_GUIDE_OFF;
 	if (valid)
 		*valid = true;
 	return m;
+}
+
+AtGuideMode at_guide_parse_mode(const char *buf, uint32_t len,
+				bool *valid)
+{
+	return at_guide_parse_mode_ex(buf, len, valid, NULL);
 }
 
 const char *at_guide_mode_name(AtGuideMode mode)
@@ -61,6 +93,9 @@ const char *at_guide_mode_name(AtGuideMode mode)
 	case AT_GUIDE_PROBE: return "probe";
 	case AT_GUIDE_ROW: return "row";
 	case AT_GUIDE_PANEL: return "panel";
+	case AT_GUIDE_XUI: return "xui";
+	case AT_GUIDE_XUI_COPY: return "xui-copy";
+	case AT_GUIDE_XUI_ROW: return "xui-row";
 	default: return "off";
 	}
 }
@@ -152,18 +187,24 @@ bool at_guide_guard_parse(const char *buf, uint32_t len,
 			key = K_STRIKES;
 		} else if (tok_eq(line, eq, "blacklist")) {
 			if (v & ~((1u << AT_GUIDE_ROW) |
-				  (1u << AT_GUIDE_PANEL)))
+				  (1u << AT_GUIDE_PANEL) |
+				  (1u << AT_GUIDE_XUI_COPY) |
+			  (1u << AT_GUIDE_XUI_ROW)))
 				return false;
 			g.blacklist_mask = v;
 			key = K_BLACKLIST;
 		} else if (tok_eq(line, eq, "risky")) {
-			if (v > (uint32_t)AT_GUIDE_PANEL)
+			if (v > (uint32_t)AT_GUIDE_XUI_ROW ||
+			    v == (uint32_t)AT_GUIDE_PROBE ||
+			    v == (uint32_t)AT_GUIDE_XUI)
 				return false;
 			g.risky_mode = v;
 			key = K_RISKY;
 		} else if (tok_eq(line, eq, "exercised")) {
 			if (v & ~((1u << AT_GUIDE_ROW) |
-				  (1u << AT_GUIDE_PANEL)))
+				  (1u << AT_GUIDE_PANEL) |
+				  (1u << AT_GUIDE_XUI_COPY) |
+			  (1u << AT_GUIDE_XUI_ROW)))
 				return false;
 			g.exercised_mask = v;
 			key = K_EXERCISED;
@@ -252,8 +293,9 @@ uint32_t at_guide_guard_serialize(const AtGuideGuard *g,
 	return n;
 }
 
-AtGuideBootDecision at_guide_boot_decide(AtGuideGuard *g,
-					 AtGuideMode requested)
+AtGuideBootDecision at_guide_boot_decide_ex(AtGuideGuard *g,
+					    AtGuideMode requested,
+					    bool guard_reset)
 {
 	AtGuideBootDecision d;
 	d.effective = requested;
@@ -261,13 +303,19 @@ AtGuideBootDecision at_guide_boot_decide(AtGuideGuard *g,
 	d.strike_exercised = false;
 	d.downgraded = false;
 	d.safe_mode = false;
-	if (g->risky_mode >= (uint32_t)AT_GUIDE_ROW &&
-	    g->risky_mode <= (uint32_t)AT_GUIDE_PANEL) {
+	d.guard_reset_applied = false;
+	if (g->risky_mode == (uint32_t)AT_GUIDE_ROW ||
+	    g->risky_mode == (uint32_t)AT_GUIDE_PANEL ||
+	    g->risky_mode == (uint32_t)AT_GUIDE_XUI_COPY ||
+	    g->risky_mode == (uint32_t)AT_GUIDE_XUI_ROW) {
 		/* Previous boot froze/was cut while patched. */
 		g->strikes++;
-		for (uint32_t m = g->risky_mode;
-		     m <= (uint32_t)AT_GUIDE_PANEL; m++)
-			g->blacklist_mask |= 1u << m;
+		if (g->risky_mode >= (uint32_t)AT_GUIDE_XUI_COPY)
+			g->blacklist_mask |= 1u << g->risky_mode;
+		else
+			for (uint32_t m = g->risky_mode;
+			     m <= (uint32_t)AT_GUIDE_PANEL; m++)
+				g->blacklist_mask |= 1u << m;
 		d.strike_added = true;
 		d.strike_exercised =
 			(g->exercised_mask & (1u << g->risky_mode)) != 0;
@@ -278,17 +326,46 @@ AtGuideBootDecision at_guide_boot_decide(AtGuideGuard *g,
 		d.safe_mode = true;
 		d.effective = AT_GUIDE_OFF;
 	} else {
+		/* XUI (4) is read-only and never blacklisted:
+		 * its bit is never set, so row/panel strikes
+		 * leave it effective (diagnostics survive). */
 		while (d.effective > AT_GUIDE_OFF &&
 		       (g->blacklist_mask & (1u << (uint32_t)d.effective)))
 			d.effective = (AtGuideMode)((uint32_t)d.effective - 1u);
 	}
 	d.downgraded = d.effective != requested;
+	if (guard_reset &&
+	    (requested == AT_GUIDE_ROW ||
+	     requested == AT_GUIDE_XUI_ROW)) {
+		/* Explicit one-time reset ("row-reset" /
+		 * "xui-row-reset"), after the leftover risky
+		 * marker above was consumed/reported: clear
+		 * strikes + blacklist, lift safe mode. Shell
+		 * persists + rewrites flag to the plain mode
+		 * token so the reset cannot re-apply. Plain
+		 * tokens (guard_reset=false) stay blocked by
+		 * the blacklist. */
+		g->strikes = 0;
+		g->blacklist_mask = 0;
+		d.effective = requested;
+		d.safe_mode = false;
+		d.downgraded = false;
+		d.guard_reset_applied = true;
+	}
 	return d;
+}
+
+AtGuideBootDecision at_guide_boot_decide(AtGuideGuard *g,
+					 AtGuideMode requested)
+{
+	return at_guide_boot_decide_ex(g, requested, false);
 }
 
 bool at_guide_guard_begin_risky(AtGuideGuard *g, AtGuideMode mode)
 {
-	if (mode < AT_GUIDE_ROW || mode > AT_GUIDE_PANEL)
+	if (mode != AT_GUIDE_ROW && mode != AT_GUIDE_PANEL &&
+	    mode != AT_GUIDE_XUI_COPY &&
+	    mode != AT_GUIDE_XUI_ROW)
 		return false;
 	if (g->strikes >= AT_GUIDE_MAX_STRIKES)
 		return false;
@@ -301,7 +378,9 @@ bool at_guide_guard_begin_risky(AtGuideGuard *g, AtGuideMode mode)
 
 bool at_guide_guard_mark_exercised(AtGuideGuard *g, AtGuideMode mode)
 {
-	if (mode < AT_GUIDE_ROW || mode > AT_GUIDE_PANEL)
+	if (mode != AT_GUIDE_ROW && mode != AT_GUIDE_PANEL &&
+	    mode != AT_GUIDE_XUI_COPY &&
+	    mode != AT_GUIDE_XUI_ROW)
 		return false;
 	if (g->risky_mode != (uint32_t)mode)
 		return false;
@@ -315,7 +394,9 @@ bool at_guide_guard_clear_due(const AtGuideGuard *g, AtGuideMode mode,
 			      uint32_t patched_elapsed_ms,
 			      uint32_t exercised_elapsed_ms)
 {
-	if (!g || mode < AT_GUIDE_ROW || mode > AT_GUIDE_PANEL)
+	if (!g || (mode != AT_GUIDE_ROW && mode != AT_GUIDE_PANEL &&
+		   mode != AT_GUIDE_XUI_COPY &&
+	    mode != AT_GUIDE_XUI_ROW))
 		return false;
 	if (g->risky_mode != (uint32_t)mode)
 		return false;
@@ -336,9 +417,11 @@ void at_guide_guard_stable_clear(AtGuideGuard *g)
 bool at_guide_install_due(AtGuideMode mode, uint32_t elapsed_ms,
 			  uint32_t title_stable_ms, bool title_seen)
 {
-	if (mode == AT_GUIDE_PROBE)
+	if (mode == AT_GUIDE_PROBE || mode == AT_GUIDE_XUI)
 		return elapsed_ms >= AT_GUIDE_PROBE_MS;
-	if (mode != AT_GUIDE_ROW && mode != AT_GUIDE_PANEL)
+	if (mode != AT_GUIDE_ROW && mode != AT_GUIDE_PANEL &&
+	    mode != AT_GUIDE_XUI_COPY &&
+	    mode != AT_GUIDE_XUI_ROW)
 		return false;
 	return elapsed_ms >= AT_GUIDE_SETTLE_MS && title_seen &&
 	       title_stable_ms >= AT_GUIDE_TITLE_STABLE_MS;
@@ -395,8 +478,16 @@ void at_guide_scan_image(const uint32_t *words, uint32_t word_count,
 		 * watched stock address. A data word can match
 		 * too, so the shell logs this as unattributed. */
 		for (w = 0; w < AT_GUIDE_WATCH_COUNT; w++)
-			if (watch_addrs[w] && word == watch_addrs[w])
+			if (watch_addrs[w] && word == watch_addrs[w]) {
+				if (out->slot_count[w] <
+				    AT_GUIDE_MAX_SITES) {
+					AtGuideSite *st = &out->slot_sites
+						[w][out->slot_count[w]];
+					st->offset = i * 4u;
+					st->target = word;
+				}
 				sat_inc(&out->slot_count[w]);
+			}
 		if (i + 3 >= word_count)
 			continue;
 		if ((word & 0xFFFF0000u) != THUNK_LIS_R11 ||
@@ -459,6 +550,18 @@ bool at_guide_scan_patchable(const AtGuideScan *scan, uint32_t idx)
 	       scan->site_overflow[idx] == 0;
 }
 
+bool at_guide_scan_slot_patchable(const AtGuideScan *scan,
+				  uint32_t idx)
+{
+	if (!scan || idx >= AT_GUIDE_WATCH_COUNT)
+		return false;
+	if (scan->slot_count[idx] != 1)
+		return false;
+	uint32_t off = scan->slot_sites[idx][0].offset;
+	return off >= AT_GUIDE_IAT_LO && off < AT_GUIDE_IAT_HI &&
+	       (off & 3u) == 0;
+}
+
 static bool proof_valid(const AtGuideImportProof *proof,
 			uint32_t target, uint32_t stock,
 			uint32_t hud_base, uint32_t hud_size)
@@ -467,7 +570,8 @@ static bool proof_valid(const AtGuideImportProof *proof,
 		return false;
 	if (proof->ordinal != AT_GUIDE_ORD_MSG_BOX &&
 	    proof->ordinal != AT_GUIDE_ORD_UNKNOWN_745 &&
-	    proof->ordinal != AT_GUIDE_ORD_WMC_FALLBACK)
+	    proof->ordinal != AT_GUIDE_ORD_WMC_FALLBACK &&
+	    proof->ordinal != AT_GUIDE_ORD_LAUNCH_TITLE)
 		return false;
 	if (proof->target != target || proof->stock != stock ||
 	    proof->slot_value != target)
@@ -615,7 +719,7 @@ const AtGuideSignature *at_guide_default_signature(void)
 {
 	/* Unpinned until row-mode logs pin caller/args (P0-3).
 	 * Pinning = fill caller range + arg mask/values here
-	 * from a logged Guide-open Media-row hit, set pinned. */
+	 * from a logged Guide-open Settings-entry hit, set pinned. */
 	static const AtGuideSignature sig = { false, 0, 0, 0,
 					      { 0, 0, 0, 0, 0, 0, 0, 0 } };
 	return &sig;
@@ -665,6 +769,15 @@ bool at_guide_flag_unchanged(AtGuideMode requested, AtGuideMode now,
 			     bool valid)
 {
 	return valid && requested != AT_GUIDE_OFF && now == requested;
+}
+
+bool at_guide_flag_unchanged_ex(AtGuideMode requested,
+				bool requested_reset,
+				AtGuideMode now, bool now_reset,
+				bool valid)
+{
+	return at_guide_flag_unchanged(requested, now, valid) &&
+	       requested_reset == now_reset;
 }
 
 bool at_guide_persist_retry_due(uint32_t failures,
@@ -1165,4 +1278,1304 @@ uint32_t at_guide_build_draw_ex(const AtGuidePanel *p,
 			  "A select   B back   Y details   X turn off" :
 			  "A select   B back   Y details   X turn on");
 	return b.n;
+}
+
+bool at_guide_settings_repurpose_ok(AtGuideSettingsEntry entry,
+				    bool signature_pinned,
+				    bool fallback_available)
+{
+	/* Only Family Settings, only pinned, only with a
+	 * fallback that restores the stock page. */
+	return entry == AT_GUIDE_SETTINGS_FAMILY &&
+	       signature_pinned && fallback_available;
+}
+
+const char *at_guide_settings_entry_name(AtGuideSettingsEntry entry)
+{
+	switch (entry) {
+	case AT_GUIDE_SETTINGS_PREFERENCES: return "Preferences";
+	case AT_GUIDE_SETTINGS_FAMILY: return "Family Settings";
+	case AT_GUIDE_SETTINGS_SYSTEM: return "System Settings";
+	case AT_GUIDE_SETTINGS_TURN_OFF: return "Turn Off Console";
+	}
+	return "unknown";
+}
+
+/* ---- extended read-only probe (probe v2) ---- */
+
+uint32_t at_guide_ordinal_for_addr(const AtGuideOrdinalAddr *table,
+				   uint32_t table_count, uint32_t addr)
+{
+	if (!table || !addr)
+		return 0;
+	if (table_count > AT_GUIDE_ORDINAL_TABLE_MAX)
+		table_count = AT_GUIDE_ORDINAL_TABLE_MAX;
+	for (uint32_t i = 0; i < table_count; i++)
+		if (table[i].addr == addr)
+			return table[i].ordinal;
+	return 0;
+}
+
+void at_guide_scan_slots(const uint32_t *words, uint32_t word_count,
+			 uint32_t xam_base, uint32_t xam_size,
+			 const AtGuideOrdinalAddr *table,
+			 uint32_t table_count, AtGuideSlotDump *out)
+{
+	out->kept = 0;
+	out->total = 0;
+	out->overflow = 0;
+	out->matched = 0;
+	if (!words || !xam_base || !xam_size)
+		return;
+	for (uint32_t i = 0; i < word_count; i++) {
+		uint32_t value = words[i];
+		if (!in_range(value, xam_base, xam_size))
+			continue;
+		sat_inc(&out->total);
+		if (out->kept >= AT_GUIDE_SLOT_MAX) {
+			sat_inc(&out->overflow);
+			continue;
+		}
+		AtGuideSlot *s = &out->slots[out->kept++];
+		s->offset = i * 4u;
+		s->value = value;
+		s->ordinal = at_guide_ordinal_for_addr(table,
+						       table_count,
+						       value);
+		if (s->ordinal)
+			sat_inc(&out->matched);
+	}
+}
+
+void at_guide_ui_tracker_init(AtGuideUiTracker *t)
+{
+	t->seeded = false;
+	t->active = false;
+	t->opens = 0;
+	t->closes = 0;
+	t->last_change_ms = 0;
+	t->open_since_ms = 0;
+}
+
+AtGuideUiEvent at_guide_ui_tracker_update(AtGuideUiTracker *t,
+					  bool active, uint32_t now_ms,
+					  uint32_t *duration_ms)
+{
+	if (duration_ms)
+		*duration_ms = 0;
+	if (!t->seeded) {
+		t->seeded = true;
+		t->active = active;
+		t->last_change_ms = now_ms;
+		if (active)
+			t->open_since_ms = now_ms;
+		return AT_GUIDE_UI_NONE;
+	}
+	if (active == t->active)
+		return AT_GUIDE_UI_NONE;
+	t->active = active;
+	t->last_change_ms = now_ms;
+	if (active) {
+		t->opens++;
+		t->open_since_ms = now_ms;
+		return AT_GUIDE_UI_OPENED;
+	}
+	t->closes++;
+	if (duration_ms)
+		*duration_ms = now_ms - t->open_since_ms;
+	return AT_GUIDE_UI_CLOSED;
+}
+
+void at_guide_marker_init(AtGuideMarkerState *s)
+{
+	s->seq = 0;
+	s->dropped = 0;
+}
+
+bool at_guide_marker_next_ex(AtGuideMarkerState *s, uint32_t pad,
+			     uint32_t pressed, uint32_t buttons,
+			     uint32_t ms, bool ui_active,
+			     AtGuideMarker *out)
+{
+	if (s->seq >= AT_GUIDE_MARKER_MAX) {
+		s->dropped++;
+		return false;
+	}
+	s->seq++;
+	if (out) {
+		out->seq = s->seq;
+		out->button = pressed & AT_GUIDE_PAD_A ?
+				      AT_GUIDE_BTN_A :
+			      pressed & AT_GUIDE_PAD_B ?
+				      AT_GUIDE_BTN_B :
+				      AT_GUIDE_BTN_NONE;
+		out->pad = pad;
+		out->pressed = pressed;
+		out->buttons = buttons;
+		out->ms = ms;
+		out->ui_active = ui_active;
+	}
+	return true;
+}
+
+bool at_guide_marker_next(AtGuideMarkerState *s, uint32_t button,
+			  uint32_t ms, bool ui_active,
+			  AtGuideMarker *out)
+{
+	uint32_t pressed = button == AT_GUIDE_BTN_A ?
+				   AT_GUIDE_PAD_A :
+			   button == AT_GUIDE_BTN_B ?
+				   AT_GUIDE_PAD_B : 0;
+	bool ok = at_guide_marker_next_ex(s, 0, pressed, pressed,
+					  ms, ui_active, out);
+	if (ok && out)
+		out->button = button; /* preserve caller's label */
+	return ok;
+}
+
+/* ---- hud XUI row-addition probe (v8.8, read-only) ---- */
+
+static const char *const xui_labels[AT_GUIDE_XUI_LABEL_COUNT] = {
+	"Preferences", "Family", "System",
+	"Turn Off", "Settings", "Media"
+};
+
+const char *at_guide_xui_label(uint32_t label)
+{
+	return label < AT_GUIDE_XUI_LABEL_COUNT ?
+		xui_labels[label] : "unknown";
+}
+
+const char *at_guide_xui_encoding_name(AtGuideXuiEncoding enc)
+{
+	switch (enc) {
+	case AT_GUIDE_XUI_ENC_UTF16BE: return "utf16be";
+	case AT_GUIDE_XUI_ENC_UTF16LE: return "utf16le";
+	default: return "ascii";
+	}
+}
+
+static uint32_t xui_label_len(uint32_t label)
+{
+	uint32_t n = 0;
+	while (xui_labels[label][n])
+		n++;
+	return n;
+}
+
+/* Encoded byte length of a label in an encoding. */
+static uint32_t xui_enc_len(uint32_t label, uint32_t enc)
+{
+	uint32_t n = xui_label_len(label);
+	return enc == AT_GUIDE_XUI_ENC_ASCII ? n : n * 2u;
+}
+
+static bool xui_match_at(const uint8_t *bytes, uint32_t len,
+			 uint32_t off, uint32_t label, uint32_t enc)
+{
+	uint32_t n = xui_label_len(label);
+	/* Wide strings are 2-aligned; without this a UTF-16BE
+	 * string also matches UTF-16LE shifted by one byte. */
+	if (enc != AT_GUIDE_XUI_ENC_ASCII && (off & 1u))
+		return false;
+	if (off > len || xui_enc_len(label, enc) > len - off)
+		return false;
+	for (uint32_t i = 0; i < n; i++) {
+		uint8_t c = (uint8_t)xui_labels[label][i];
+		if (enc == AT_GUIDE_XUI_ENC_ASCII) {
+			if (bytes[off + i] != c)
+				return false;
+		} else if (enc == AT_GUIDE_XUI_ENC_UTF16BE) {
+			if (bytes[off + 2u * i] != 0 ||
+			    bytes[off + 2u * i + 1u] != c)
+				return false;
+		} else {
+			if (bytes[off + 2u * i] != c ||
+			    bytes[off + 2u * i + 1u] != 0)
+				return false;
+		}
+	}
+	return true;
+}
+
+/* Context window: 8 aligned BE words, hit word at index 4
+ * when room allows; clamped at both image ends, zero-filled
+ * past the end. Returns ctx_offset. */
+static uint32_t xui_ctx_bytes(const uint8_t *bytes, uint32_t len,
+			      uint32_t hit_off,
+			      uint32_t ctx[AT_GUIDE_XUI_CTX_WORDS])
+{
+	uint32_t aligned = hit_off & ~3u;
+	uint32_t start = aligned >= 16u ? aligned - 16u : 0;
+	for (uint32_t i = 0; i < AT_GUIDE_XUI_CTX_WORDS; i++) {
+		uint32_t o = start + 4u * i;
+		uint32_t w = 0;
+		for (uint32_t b = 0; b < 4u; b++)
+			w = (w << 8) |
+			    (o + b < len ? bytes[o + b] : 0u);
+		ctx[i] = w;
+	}
+	return start;
+}
+
+static uint32_t xui_ctx_words(const uint32_t *words,
+			      uint32_t word_count, uint32_t hit_word,
+			      uint32_t ctx[AT_GUIDE_XUI_CTX_WORDS])
+{
+	uint32_t start = hit_word >= 4u ? hit_word - 4u : 0;
+	for (uint32_t i = 0; i < AT_GUIDE_XUI_CTX_WORDS; i++) {
+		uint32_t idx = start + i;
+		ctx[i] = idx < word_count ? words[idx] : 0;
+	}
+	return start * 4u;
+}
+
+void at_guide_xui_scan_strings(const uint8_t *bytes, uint32_t len,
+			       AtGuideXuiStringDump *out)
+{
+	for (uint32_t i = 0; i < AT_GUIDE_XUI_LABEL_COUNT; i++) {
+		out->per_label_total[i] = 0;
+		out->per_label_kept[i] = 0;
+	}
+	out->kept = 0;
+	out->total = 0;
+	out->overflow = 0;
+	if (!bytes || !len)
+		return;
+	for (uint32_t off = 0; off < len; off++) {
+		for (uint32_t label = 0;
+		     label < AT_GUIDE_XUI_LABEL_COUNT; label++) {
+			for (uint32_t enc = 0; enc < 3u; enc++) {
+				if (!xui_match_at(bytes, len, off,
+						  label, enc))
+					continue;
+				sat_inc(&out->total);
+				sat_inc(&out->per_label_total[label]);
+				if (out->kept >=
+				    AT_GUIDE_XUI_STRING_MAX) {
+					sat_inc(&out->overflow);
+					continue;
+				}
+				AtGuideXuiString *h =
+					&out->hits[out->kept++];
+				h->offset = off;
+				h->label = label;
+				h->encoding = enc;
+				h->ctx_offset = xui_ctx_bytes(
+					bytes, len, off, h->ctx);
+				sat_inc(&out->per_label_kept[label]);
+			}
+		}
+	}
+}
+
+/* Kept-string index for an exact pointer value, or -1. */
+static int32_t xui_string_for_ptr(uint32_t value, uint32_t hud_base,
+				  const AtGuideXuiStringDump *strings)
+{
+	if (!strings || value < hud_base)
+		return -1;
+	uint32_t off = value - hud_base;
+	/* Hits are kept in ascending offset order (scan
+	 * order): binary search, so the word scan stays
+	 * cheap on the plugin thread. */
+	uint32_t lo = 0, hi = strings->kept;
+	while (lo < hi) {
+		uint32_t mid = lo + (hi - lo) / 2u;
+		if (strings->hits[mid].offset < off)
+			lo = mid + 1u;
+		else if (strings->hits[mid].offset > off)
+			hi = mid;
+		else
+			return (int32_t)mid;
+	}
+	return -1;
+}
+
+void at_guide_xui_scan_pointers(const uint32_t *words,
+				uint32_t word_count,
+				uint32_t hud_base,
+				const AtGuideXuiStringDump *strings,
+				AtGuideXuiPtrDump *out)
+{
+	out->kept = 0;
+	out->total = 0;
+	out->overflow = 0;
+	if (!words || !strings || !strings->kept)
+		return;
+	for (uint32_t i = 0; i < word_count; i++) {
+		int32_t si = xui_string_for_ptr(words[i], hud_base,
+						strings);
+		if (si < 0)
+			continue;
+		sat_inc(&out->total);
+		if (out->kept >= AT_GUIDE_XUI_PTR_MAX) {
+			sat_inc(&out->overflow);
+			continue;
+		}
+		AtGuideXuiPtr *h = &out->hits[out->kept++];
+		h->offset = i * 4u;
+		h->value = words[i];
+		h->label = strings->hits[si].label;
+		h->string_offset = strings->hits[si].offset;
+		h->ctx_offset = xui_ctx_words(words, word_count, i,
+					      h->ctx);
+	}
+}
+
+void at_guide_xui_scan_arrays(const uint32_t *words,
+			      uint32_t word_count,
+			      uint32_t hud_base,
+			      const AtGuideXuiStringDump *strings,
+			      AtGuideXuiArrayDump *out)
+{
+	out->kept = 0;
+	out->total = 0;
+	out->overflow = 0;
+	if (!words || !strings || !strings->kept || word_count < 4u)
+		return;
+	for (uint32_t i = 0; i + 4u <= word_count; i++) {
+		int32_t si[4];
+		uint32_t distinct = 0;
+		bool ok = true;
+		for (uint32_t k = 0; k < 4u; k++) {
+			si[k] = xui_string_for_ptr(words[i + k],
+						   hud_base, strings);
+			if (si[k] < 0) {
+				ok = false;
+				break;
+			}
+		}
+		if (!ok)
+			continue;
+		for (uint32_t k = 0; k < 4u; k++) {
+			bool seen = false;
+			for (uint32_t j = 0; j < k; j++)
+				if (strings->hits[si[j]].label ==
+				    strings->hits[si[k]].label)
+					seen = true;
+			if (!seen)
+				distinct++;
+		}
+		if (distinct < 3u)
+			continue;
+		sat_inc(&out->total);
+		if (out->kept >= AT_GUIDE_XUI_ARRAY_MAX) {
+			sat_inc(&out->overflow);
+			continue;
+		}
+		AtGuideXuiArray *h = &out->hits[out->kept++];
+		h->offset = i * 4u;
+		h->distinct = distinct;
+		for (uint32_t k = 0; k < 4u; k++) {
+			h->label[k] = strings->hits[si[k]].label;
+			h->string_offset[k] =
+				strings->hits[si[k]].offset;
+		}
+		h->ctx_offset = xui_ctx_words(words, word_count, i,
+					      h->ctx);
+	}
+}
+
+void at_guide_xui_scan_table_strings(const uint8_t *bytes,
+				     uint32_t len,
+				     AtGuideXuiTableStringDump *out)
+{
+	for (uint32_t z = 0; z < sizeof *out; z++)
+		((uint8_t *)out)[z] = 0;
+	if (!bytes)
+		return;
+	uint32_t end = AT_GUIDE_XUI_TABLE_OFF + AT_GUIDE_XUI_TABLE_LEN;
+	if (end > len)
+		end = len;
+	uint32_t i = AT_GUIDE_XUI_TABLE_OFF;
+	while (i < end) {
+		if (bytes[i] < 0x20u || bytes[i] > 0x7Eu) {
+			i++;
+			continue;
+		}
+		uint32_t start = i;
+		while (i < end && bytes[i] >= 0x20u && bytes[i] <= 0x7Eu)
+			i++;
+		uint32_t n = i - start;
+		if (n < 3u)
+			continue;
+		out->total++;
+		if (out->kept >= AT_GUIDE_XUI_TABLE_STR_MAX) {
+			out->overflow++;
+			continue;
+		}
+		AtGuideXuiTableString *h = &out->hits[out->kept++];
+		h->offset = start;
+		h->len = n;
+		uint32_t c = n < 63u ? n : 63u;
+		for (uint32_t z = 0; z < c; z++)
+			h->text[z] = (char)bytes[start + z];
+		h->text[c] = 0;
+	}
+}
+
+void at_guide_xui_scan_table_pointers(const uint32_t *words,
+				      uint32_t word_count,
+				      uint32_t hud_base,
+				      AtGuideXuiTablePtrDump *out)
+{
+	for (uint32_t z = 0; z < sizeof *out; z++)
+		((uint8_t *)out)[z] = 0;
+	if (!words)
+		return;
+	uint32_t lo = hud_base + AT_GUIDE_XUI_TABLE_OFF;
+	uint32_t hi = lo + AT_GUIDE_XUI_TABLE_LEN;
+	for (uint32_t i = 0; i < word_count; i++) {
+		uint32_t v = words[i];
+		if (v < lo || v >= hi)
+			continue;
+		out->total++;
+		if (out->kept >= AT_GUIDE_XUI_TABLE_PTR_MAX) {
+			out->overflow++;
+			continue;
+		}
+		AtGuideXuiTablePtr *h = &out->hits[out->kept++];
+		h->offset = i * 4u;
+		h->value = v;
+		h->target_offset = v - hud_base;
+		h->ctx_offset = xui_ctx_words(words, word_count, i, h->ctx);
+	}
+}
+
+void at_guide_xui_scan_code_refs_range(const uint32_t *words,
+				       uint32_t word_count,
+				       uint32_t hud_base,
+				       uint32_t lo_off, uint32_t hi_off,
+				       AtGuideXuiCodeRefDump *out)
+{
+	for (uint32_t z = 0; z < sizeof *out; z++)
+		((uint8_t *)out)[z] = 0;
+	if (!words || !hud_base)
+		return;
+	uint32_t hi16 = hud_base >> 16;
+	for (uint32_t i = 0; i < word_count; i++) {
+		uint32_t w = words[i];
+		/* lis rD,imm = addis rD,0,imm: op 15, RA 0 */
+		if ((w >> 26) != 15u || ((w >> 16) & 31u) != 0u)
+			continue;
+		uint32_t imm = w & 0xFFFFu;
+		if (imm != hi16 && imm != hi16 + 1u)
+			continue;
+		out->lis_sites++;
+		uint32_t reg = (w >> 21) & 31u;
+		uint32_t base = imm << 16;
+		for (uint32_t j = 1; j <= 4 && i + j < word_count; j++) {
+			uint32_t v = words[i + j];
+			uint32_t op = v >> 26;
+			uint32_t ra = (v >> 16) & 31u;
+			uint32_t rd = (v >> 21) & 31u;
+			uint32_t addr = 0, kind = 0;
+			bool match = false;
+			if (op == 24u && rd == reg && ra == reg) {
+				addr = base | (v & 0xFFFFu);
+				kind = 0; match = true;
+			} else if (op == 14u && rd == reg && ra == reg) {
+				addr = base + (uint32_t)(int32_t)
+					(int16_t)(v & 0xFFFFu);
+				kind = 1; match = true;
+			}
+			if (!match)
+				continue;
+			if (addr < hud_base + lo_off ||
+			    addr >= hud_base + hi_off)
+				continue;
+			out->total++;
+			if (out->kept >= AT_GUIDE_XUI_CODEREF_MAX) {
+				out->overflow++;
+				continue;
+			}
+			AtGuideXuiCodeRef *h = &out->hits[out->kept++];
+			h->offset = i * 4u;
+			h->target_offset = addr - hud_base;
+			h->reg = reg;
+			h->kind = kind;
+			h->ctx_offset = xui_ctx_words(words, word_count,
+						      i, h->ctx);
+		}
+	}
+}
+
+void at_guide_xui_scan_code_refs(const uint32_t *words,
+				 uint32_t word_count,
+				 uint32_t hud_base,
+				 AtGuideXuiCodeRefDump *out)
+{
+	at_guide_xui_scan_code_refs_range(
+		words, word_count, hud_base, AT_GUIDE_XUI_TABLE_OFF,
+		AT_GUIDE_XUI_TABLE_OFF + AT_GUIDE_XUI_TABLE_LEN, out);
+}
+
+void at_guide_xui_scan_branch_refs(const uint32_t *words,
+				   uint32_t word_count,
+				   uint32_t lo_off, uint32_t hi_off,
+				   AtGuideXuiBranchRefDump *out)
+{
+	for (uint32_t z = 0; z < sizeof *out; z++)
+		((uint8_t *)out)[z] = 0;
+	if (!words)
+		return;
+	for (uint32_t i = 0; i < word_count; i++) {
+		uint32_t w = words[i];
+		if ((w >> 26) != 18u || (w & 2u)) /* b/bl, AA=0 */
+			continue;
+		int32_t disp = (int32_t)(w & 0x03FFFFFCu);
+		if (disp & 0x02000000)
+			disp -= 0x04000000;
+		int64_t target = (int64_t)(i * 4u) + disp;
+		if (target < (int64_t)lo_off || target >= (int64_t)hi_off)
+			continue;
+		out->total++;
+		if (out->kept >= AT_GUIDE_XUI_BRANCH_MAX) {
+			out->overflow++;
+			continue;
+		}
+		AtGuideXuiBranchRef *h = &out->hits[out->kept++];
+		h->offset = i * 4u;
+		h->target_offset = (uint32_t)target;
+		h->link = w & 1u;
+	}
+}
+
+bool at_guide_xui_stub_targets(const uint32_t *words,
+			       uint32_t word_count,
+			       uint32_t stub_index,
+			       uint32_t out_off[3])
+{
+	if (!words || !out_off || stub_index >= AT_GUIDE_XUI_STUB_COUNT)
+		return false;
+	uint32_t base = AT_GUIDE_XUI_STUB_OFF / 4u +
+			stub_index * AT_GUIDE_XUI_STUB_WORDS;
+	if (base + AT_GUIDE_XUI_STUB_WORDS > word_count)
+		return false;
+	for (uint32_t k = 0; k < 3u; k++) {
+		uint32_t w = words[base + 3u + k];
+		out_off[k] = (w >> 26) == 14u ? (w & 0xFFFFu) : 0u;
+	}
+	return true;
+}
+
+void at_guide_xui_scan_li_r3(const uint32_t *words,
+			     uint32_t word_count,
+			     uint32_t lo_imm, uint32_t hi_imm,
+			     AtGuideXuiLiDump *out)
+{
+	*out = (AtGuideXuiLiDump){0};
+	if (!words)
+		return;
+	for (uint32_t i = 0; i < word_count; i++) {
+		uint32_t w = words[i];
+		if ((w & 0xFFFF0000u) != 0x38600000u)
+			continue;
+		uint32_t imm = w & 0xFFFFu;
+		if (imm < lo_imm || imm > hi_imm)
+			continue;
+		out->total++;
+		if (out->kept < AT_GUIDE_XUI_LI_MAX) {
+			out->hits[out->kept].offset = i * 4u;
+			out->hits[out->kept].imm = imm;
+			out->kept++;
+		} else
+			out->overflow++;
+	}
+}
+
+bool at_guide_xui_dump_due(uint32_t dumps_done, bool guide_open,
+			   uint32_t now_ms, uint32_t due_ms)
+{
+	return guide_open && due_ms != 0 &&
+	       dumps_done < AT_GUIDE_XUI_MAX_DUMPS &&
+	       (int32_t)(now_ms - due_ms) >= 0;
+}
+
+/* Names from the open xsdk imports list (xam.xex entries),
+ * plus 656/421 from prior research. NULL = unidentified. */
+const char *at_guide_ordinal_known_name(uint32_t ordinal)
+{
+	switch (ordinal) {
+	case 1u: return "NetDll_WSAStartup";
+	case 2u: return "NetDll_WSACleanup";
+	case 3u: return "NetDll_socket";
+	case 4u: return "NetDll_closesocket";
+	case 5u: return "NetDll_shutdown";
+	case 6u: return "NetDll_ioctlsocket";
+	case 7u: return "NetDll_setsockopt";
+	case 8u: return "NetDll_getsockopt";
+	case 9u: return "NetDll_getsockname";
+	case 10u: return "NetDll_getpeername";
+	case 11u: return "NetDll_bind";
+	case 12u: return "NetDll_connect";
+	case 13u: return "NetDll_listen";
+	case 14u: return "NetDll_accept";
+	case 15u: return "NetDll_select";
+	case 18u: return "NetDll_recv";
+	case 20u: return "NetDll_recvfrom";
+	case 22u: return "NetDll_send";
+	case 24u: return "NetDll_sendto";
+	case 27u: return "NetDll_WSAGetLastError";
+	case 51u: return "NetDll_XNetStartup";
+	case 52u: return "NetDll_XNetCleanup";
+	case 67u: return "NetDll_XNetDnsLookup";
+	case 68u: return "NetDll_XNetDnsRelease";
+	case 73u: return "NetDll_XNetGetTitleXnAddr";
+	case 75u: return "NetDll_XNetGetEthernetLinkStatus";
+	case 78u: return "NetDll_XNetGetOpt";
+	case 401u: return "XamInputGetState";
+	case 402u: return "XamInputSetState";
+	case 420u: return "XamLoaderLaunchTitle";
+	case 422u: return "XamLoaderSetLaunchData";
+	case 423u: return "XamLoaderGetLaunchDataSize";
+	case 424u: return "XamLoaderGetLaunchData";
+	case 425u: return "XamLoaderTerminateTitle";
+	case 507u: return "XamGetOverlappedResult";
+	case 522u: return "XamUserGetXUID";
+	case 526u: return "XamUserGetName";
+	case 528u: return "XamUserGetSigninState";
+	case 537u: return "XamUserReadProfileSettings";
+	case 551u: return "XamUserGetSigninInfo";
+	case 592u: return "XamEnumerate";
+	case 601u: return "XamContentCreateEx";
+	case 602u: return "XamContentClose";
+	case 603u: return "XamContentDelete";
+	case 604u: return "XamContentCreateEnumerator";
+	case 605u: return "XamContentCreateDeviceEnumerator";
+	case 606u: return "XamContentGetDeviceData";
+	case 607u: return "XamContentGetDeviceName";
+	case 613u: return "XamContentGetDeviceState";
+	case 615u: return "XamContentFlush";
+	case 650u: return "XamNotifyCreateListener";
+	case 651u: return "XNotifyGetNext";
+	case 700u: return "XamShowSigninUI";
+	case 705u: return "XamShowKeyboardUI";
+	case 714u: return "XamShowMessageBoxUI";
+	case 748u: return "XamIsUIActive";
+	case 973u: return "XGetLanguage";
+	case 1087u: return "GetTimeZoneInformation";
+	case 1495u: return "XamGetLocaleEx";
+	case AT_GUIDE_ORD_NOTIFY: return "XNotifyQueueUI";
+	case AT_GUIDE_ORD_WMC_FALLBACK:
+		return "unknown-wmc-fallback";
+	default: return NULL;
+	}
+}
+
+/* ---- XUIZ archive entry lookup ---- */
+static uint32_t xuiz_be32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+uint32_t at_guide_xuiz_name_table_len(const uint8_t *arc,
+				      uint32_t len)
+{
+	if (!arc || len < AT_GUIDE_XUIZ_HEADER_LEN)
+		return 0;
+	if (arc[0] != 'X' || arc[1] != 'U' || arc[2] != 'I' ||
+	    arc[3] != 'Z')
+		return 0;
+	if (xuiz_be32(arc + 4) != 3u)
+		return 0;
+	uint32_t total = xuiz_be32(arc + 8);
+	uint32_t zero = xuiz_be32(arc + 12);
+	uint32_t ntl = xuiz_be32(arc + 16);
+	if (!total || total > len || zero != 0 || !ntl ||
+	    AT_GUIDE_XUIZ_HEADER_LEN + ntl > total)
+		return 0;
+	return ntl;
+}
+bool at_guide_xuiz_find(const uint8_t *arc, uint32_t len,
+			const char *name, AtGuideXuizEntry *out)
+{
+	uint32_t ntl = at_guide_xuiz_name_table_len(arc, len);
+	if (!ntl || !name || !out)
+		return false;
+	uint32_t total = xuiz_be32(arc + 8);
+	uint32_t count = ((uint32_t)arc[20] << 8) | arc[21];
+	uint32_t data_off = AT_GUIDE_XUIZ_HEADER_LEN + ntl;
+	uint32_t pos = AT_GUIDE_XUIZ_HEADER_LEN;
+	uint32_t expect_off = 0;
+	uint32_t want_len = 0;
+	while (name[want_len])
+		want_len++;
+	for (uint32_t i = 0; i < count; i++) {
+		if (pos + 9u > data_off)
+			return false;
+		uint32_t size = xuiz_be32(arc + pos);
+		uint32_t offset = xuiz_be32(arc + pos + 4);
+		uint32_t nl = arc[pos + 8];
+		/* Entry name has NO trailing NUL (hardware v8.17:
+		 * Strings.xus then next size immediately). */
+		if (!nl || pos + 9u + nl > data_off)
+			return false;
+		/* Cumulative offsets, data inside archive. */
+		if (offset != expect_off ||
+		    data_off + offset + size > total ||
+		    data_off + offset + size < data_off)
+			return false;
+		expect_off += size;
+		bool match = nl == want_len;
+		for (uint32_t k = 0; match && k < nl; k++)
+			if (arc[pos + 9u + k] != (uint8_t)name[k])
+				match = false;
+		if (match) {
+			out->entry_off = pos;
+			out->size = size;
+			out->offset = offset;
+			out->data_off = data_off + offset;
+			return true;
+		}
+		pos += 9u + nl;
+	}
+	return false;
+}
+bool at_guide_xuiz_offset_for_buffer(uint32_t hud_base,
+				     uint32_t archive_off,
+				     uint32_t name_table_len,
+				     uint32_t buffer_addr,
+				     uint32_t *out_offset)
+{
+	if (!hud_base || !name_table_len || !buffer_addr ||
+	    !out_offset)
+		return false;
+	uint32_t data_base = hud_base + archive_off +
+			     AT_GUIDE_XUIZ_HEADER_LEN + name_table_len;
+	if (buffer_addr <= data_base)
+		return false;
+	*out_offset = buffer_addr - data_base;
+	return true;
+}
+
+/* ---- XUIB modified-scene row-add candidate (v8.19) ----
+ * Evidence: hud CPU dump scenes SignedIn total 0x357,
+ * SignedOut 0x2C7, Server 0x223 (no btnSystemSettings).
+ * DATA is a token stream; the System Settings row segment
+ * (18 bytes, 00 00 terminated) is pinned by scene size +
+ * offset + pattern. Clone it below System Settings with
+ * appended STRN strings; following row tokens shift +1.
+ * NOT proven: segment grammar, VECT row geometry, select
+ * command routing. Candidate only; deploy needs Omar
+ * approval, boot guard + flag-off restore armed. */
+static uint32_t xuib_be16(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 8) | (uint32_t)p[1];
+}
+static void xuib_put_be16(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 8);
+	p[1] = (uint8_t)v;
+}
+static void xuib_put_be32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24);
+	p[1] = (uint8_t)(v >> 16);
+	p[2] = (uint8_t)(v >> 8);
+	p[3] = (uint8_t)v;
+}
+bool at_guide_xuib_add_tether_row(const uint8_t *scene,
+				  uint32_t len, uint8_t *out,
+				  uint32_t cap, uint32_t *out_len,
+				  bool *added)
+{
+	/* v8.23 in-Guide panel: clone is a
+	 * GuideMainSceneNavButton whose MainScenePressPath
+	 * opens SmartGlassInfo.xur (replaced by our panel
+	 * scene buffer), like Preferences -> Options.xur.
+	 * No external .xex launch (Omar correction). */
+	static const char *names[4] = {
+		"btnTether360Manager", "Tether360",
+		"GuideMainSceneNavButton", "SmartGlassInfo.xur"
+	};
+	if (!scene || !out || !out_len || !added || len < 0x50u ||
+	    scene[0] != 'X' || scene[1] != 'U' ||
+	    scene[2] != 'I' || scene[3] != 'B')
+		return false;
+	*added = false;
+	uint32_t total = xuib_be16(scene + 0x10);
+	if (total != len || xuib_be16(scene + 0x12) != 4u)
+		return false;
+	uint32_t sec_off[4], sec_size[4];
+	static const char *sec_names[4] = {
+		"STRN", "VECT", "FLOT", "DATA"
+	};
+	for (uint32_t i = 0; i < 4; i++) {
+		const uint8_t *p = scene + 0x20 + i * 12u;
+		for (uint32_t k = 0; k < 4; k++)
+			if (p[k] != (uint8_t)sec_names[i][k])
+				return false;
+		sec_off[i] = xuiz_be32(p + 4);
+		sec_size[i] = xuiz_be32(p + 8);
+		if (sec_off[i] + sec_size[i] > len ||
+		    (i && sec_off[i] !=
+				  sec_off[i - 1] + sec_size[i - 1]))
+			return false;
+	}
+	if (sec_off[3] + sec_size[3] != len)
+		return false;
+	/* STRN: [u32 size-6][u16 count][strings...] */
+	const uint8_t *strn = scene + sec_off[0];
+	if (sec_size[0] < 6u ||
+	    xuiz_be32(strn) + 6u != sec_size[0])
+		return false;
+	uint32_t str_count = xuib_be16(strn + 4);
+	uint32_t pos = 6, sys_name_idx = 0xFFFFFFFFu;
+	uint32_t sys_label_idx = 0xFFFFFFFFu;
+	for (uint32_t i = 0; i < str_count; i++) {
+		uint32_t start = pos;
+		while (pos < sec_size[0] && strn[pos])
+			pos++;
+		if (pos >= sec_size[0])
+			return false;
+		uint32_t slen = pos - start;
+		const char *want[2] = {
+			"btnSystemSettings", "System Settings"
+		};
+		for (uint32_t w = 0; w < 2; w++) {
+			uint32_t wl = 0;
+			while (want[w][wl])
+				wl++;
+			bool eq = slen == wl;
+			for (uint32_t k = 0; eq && k < wl; k++)
+				if (strn[start + k] !=
+				    (uint8_t)want[w][k])
+					eq = false;
+			if (eq && w == 0)
+				sys_name_idx = i;
+			if (eq && w == 1)
+				sys_label_idx = i;
+		}
+		pos++;
+	}
+	if (pos != sec_size[0])
+		return false;
+	if (sys_name_idx == 0xFFFFFFFFu ||
+	    sys_label_idx == 0xFFFFFFFFu) {
+		/* Server scene: identical copy, no row. */
+		if (cap < len)
+			return false;
+		for (uint32_t i = 0; i < len; i++)
+			out[i] = scene[i];
+		*out_len = len;
+		return true;
+	}
+	/* DATA grammar (decoded 2026-12-23 from all 34 hud
+	 * XUR scenes + xam loader at 0x817E0970/0x817DFF50):
+	 * element = varint class_idx(1-based STRN), u8 flags
+	 * (bit0 properties, bit1 children, bit2 timeline,
+	 * bit3 named ref); if bit0: varint property capacity,
+	 * then one property set per class-hierarchy level:
+	 * varint bitmask + one value per set bit in descriptor
+	 * order (bool = raw byte, else varint; string values
+	 * are 1-based STRN, 0 = null; Position = VECT index;
+	 * Width/Height = FLOT index). If bit1: varint child
+	 * count, then child elements recursively.
+	 *
+	 * Tab row (GuideDashCommandNavButton), 18 bytes:
+	 *   class, flags=1, capacity=9,
+	 *   A XuiElement bitmask 15: Id(name+1), Width,
+	 *     Height, Position(VECT idx)
+	 *   B XuiControl bitmask 1218 (f4 c2): Visual,
+	 *     NavUp(name+1), NavDown(name+1), Text(label+1)
+	 *   C 0, D 0,
+	 *   E GuideDash bitmask 1: DashCommand (System=47)
+	 * Root: XuiCanvas element, one XuiScene child whose
+	 * child-count token is DATA+19; rows follow at DATA+20.
+	 *
+	 * v8.19/v8.20 error: pinned offsets DATA+87/+70 were
+	 * the System element's last 2 bytes (E bitmask +
+	 * DashCommand) plus the NEXT element's head, i.e. the
+	 * clone crossed the element boundary and corrupted
+	 * the stream (Guide auto-close ~500-1500 ms, 21x,
+	 * v8.20 boot 1; identical xui-copy scenes stable
+	 * 25.75 s). The System element itself starts at
+	 * DATA+71 (SignedIn) / DATA+54 (SignedOut).
+	 *
+	 * Clone edits: Id -> btnTether360Manager, Position
+	 * +1, NavUp -> btnSystemSettings, NavDown unchanged,
+	 * Text -> Tether360, class ->
+	 * GuideMainSceneNavButton, E value -> PressPath
+	 * SmartGlassInfo.xur (in-Guide panel, v8.23; the
+	 * v8.22 DashCommand-48 Manager launch was rejected
+	 * by Omar: stays in Guide like AnyLink).
+	 * System NavDown -> clone (nav chain both ways).
+	 * Following rows shift
+	 * Position +1; the first following row's NavUp ->
+	 * clone Id. Appended VECT slot is the next row y
+	 * (SignedIn 224, SignedOut 168; rows are y=1+28*n).
+	 * Header varints: [0] elements, [1] total property
+	 * values (+9 for the clone), [2] named elements. */
+	uint32_t seg_off, child_old;
+	/* Pinned following-row token edits (DATA offsets):
+	 * pos_off[i] Position token, old value pos_old[i];
+	 * first following row NavUp token navup_off. */
+	uint32_t pos_off[4], pos_old[4], n_pos, navup_off;
+	uint32_t exp_visual, exp_navup, exp_navdown, exp_pos;
+	if (len == 0x357u) { /* SignedIn: 8 rows */
+		seg_off = 71u;
+		child_old = 8u;
+		exp_visual = 4u; exp_navup = 8u;
+		exp_navdown = 15u; exp_pos = 3u;
+		/* Account, Kinect, Shutdown, XamShutdown */
+		pos_off[0] = 96u;  pos_old[0] = 4u;
+		pos_off[1] = 115u; pos_old[1] = 5u;
+		pos_off[2] = 132u; pos_old[2] = 6u;
+		pos_off[3] = 150u; pos_old[3] = 7u;
+		n_pos = 4u;
+		navup_off = 100u; /* Account NavUp */
+	} else if (len == 0x2C7u) { /* SignedOut: 6 rows */
+		seg_off = 54u;
+		child_old = 6u;
+		exp_visual = 3u; exp_navup = 4u;
+		exp_navdown = 11u; exp_pos = 2u;
+		/* Kinect, Shutdown, XamShutdown */
+		pos_off[0] = 79u;  pos_old[0] = 3u;
+		pos_off[1] = 96u;  pos_old[1] = 4u;
+		pos_off[2] = 114u; pos_old[2] = 5u;
+		n_pos = 3u;
+		navup_off = 84u; /* Kinect NavUp (B1219: ClassOverride first) */
+	} else
+		return false;
+	const uint32_t seg_len = 18u;
+	const uint8_t *data = scene + sec_off[3];
+	/* Exact System element pattern; refuse anything else. */
+	if (seg_off + seg_len > sec_size[3] ||
+	    data[19] != (uint8_t)child_old ||
+	    data[seg_off + 1] != 0x01u || /* flags */
+	    data[seg_off + 2] != 0x09u || /* capacity */
+	    data[seg_off + 3] != 0x0Fu || /* A bitmask 15 */
+	    data[seg_off + 4] != (uint8_t)(sys_name_idx + 1u) ||
+	    data[seg_off + 5] != 0x02u || /* Width FLOT */
+	    data[seg_off + 6] != 0x04u || /* Height FLOT */
+	    data[seg_off + 7] != (uint8_t)exp_pos ||
+	    data[seg_off + 8] != 0xF4u ||
+	    data[seg_off + 9] != 0xC2u || /* B bitmask 1218 */
+	    data[seg_off + 10] != (uint8_t)exp_visual ||
+	    data[seg_off + 11] != (uint8_t)exp_navup ||
+	    data[seg_off + 12] != (uint8_t)exp_navdown ||
+	    data[seg_off + 13] != (uint8_t)(sys_label_idx + 1u) ||
+	    data[seg_off + 14] != 0u || /* C bitmask */
+	    data[seg_off + 15] != 0u || /* D bitmask */
+	    data[seg_off + 16] != 0x01u || /* E bitmask */
+	    data[seg_off + 17] != 47u) /* DashCommand System */
+		return false;
+	for (uint32_t i = 0; i < n_pos; i++)
+		if (pos_off[i] >= sec_size[3] ||
+		    data[pos_off[i]] != (uint8_t)pos_old[i])
+			return false;
+	if (navup_off >= sec_size[3] ||
+	    data[navup_off] != (uint8_t)(sys_name_idx + 1u))
+		return false;
+	uint32_t add_str = 0;
+	for (uint32_t i = 0; i < 4; i++) {
+		uint32_t l = 0;
+		while (names[i][l])
+			l++;
+		add_str += l + 1u;
+	}
+	uint32_t new_len = len + add_str + seg_len + 12u; /* +VECT */
+	if (cap < new_len || new_len > 0xFFFFu ||
+	    str_count + 4u > 0x7Fu)
+		return false;
+	uint32_t new_name_idx = str_count;
+	uint32_t new_label_idx = str_count + 1u;
+	uint32_t new_class_idx = str_count + 2u;
+	uint32_t new_path_idx = str_count + 3u;
+	/* Rebuild: header, STRN+appended, VECT+appended,
+	 * FLOT, DATA with clone after the System element. */
+	uint32_t o = 0;
+	for (uint32_t i = 0; i < sec_off[0]; i++)
+		out[o++] = scene[i];
+	for (uint32_t i = 0; i < sec_size[0]; i++)
+		out[o++] = strn[i];
+	for (uint32_t i = 0; i < 4; i++) {
+		uint32_t l = 0;
+		while (names[i][l])
+			l++;
+		for (uint32_t k = 0; k < l; k++)
+			out[o++] = (uint8_t)names[i][k];
+		out[o++] = 0;
+	}
+	for (uint32_t s = 1; s < 3; s++) {
+		for (uint32_t i = 0; i < sec_size[s]; i++)
+			out[o++] = scene[sec_off[s] + i];
+		if (s == 1) {
+			/* Append VECT (0,y,0) for the shifted
+			 * last row: SignedIn y=224 (index 8),
+			 * SignedOut y=168 (index 6). */
+			static const uint8_t vect_si[12] = {
+				0,0,0,0, 0x43,0x60,0,0, 0,0,0,0
+			};
+			static const uint8_t vect_so[12] = {
+				0,0,0,0, 0x43,0x28,0,0, 0,0,0,0
+			};
+			const uint8_t *v = len == 0x357u ?
+				vect_si : vect_so;
+			for (uint32_t i = 0; i < 12u; i++)
+				out[o++] = v[i];
+		}
+	}
+	uint32_t data_out = o;
+	for (uint32_t i = 0; i < sec_size[3]; i++) {
+		uint8_t b = data[i];
+		for (uint32_t k = 0; k < n_pos; k++)
+			if (i == pos_off[k])
+				b = (uint8_t)(b + 1u); /* Position */
+		if (i == navup_off)
+			b = (uint8_t)(new_name_idx + 1u);
+		if (i == seg_off + 12u) /* System NavDown */
+			b = (uint8_t)(new_name_idx + 1u);
+		out[o++] = b;
+		if (i == seg_off + seg_len - 1u) {
+			for (uint32_t k = 0; k < seg_len; k++) {
+				uint8_t c = data[seg_off + k];
+				if (k == 4u) /* Id */
+					c = (uint8_t)(new_name_idx + 1u);
+				if (k == 7u) /* Position +1 */
+					c = (uint8_t)(c + 1u);
+				if (k == 11u) /* NavUp = System */
+					c = (uint8_t)(sys_name_idx + 1u);
+				if (k == 13u) /* Text */
+					c = (uint8_t)(new_label_idx + 1u);
+				if (k == 0u) /* class -> MainScene */
+					c = (uint8_t)(new_class_idx + 1u);
+				if (k == 17u) /* PressPath -> panel */
+					c = (uint8_t)(new_path_idx + 1u);
+				/* NavDown (k12) unchanged. */
+				out[o++] = c;
+			}
+		}
+	}
+	if (o != new_len)
+		return false;
+	/* Header + section table fixups. Header varints at
+	 * +0x14/+0x15/+0x16 are single bytes in both scenes
+	 * (10/77/10 SignedIn, 8/60/8 SignedOut). */
+	xuib_put_be16(out + 0x10, new_len);
+	out[0x14] = (uint8_t)(out[0x14] + 1u); /* elements */
+	out[0x15] = (uint8_t)(out[0x15] + 9u); /* prop values */
+	out[0x16] = (uint8_t)(out[0x16] + 1u); /* named */
+	uint32_t off = sec_off[0];
+	for (uint32_t s = 0; s < 4; s++) {
+		uint32_t size = sec_size[s] +
+			(s == 0 ? add_str :
+			 s == 1 ? 12u :
+			 s == 3 ? seg_len : 0u);
+		xuib_put_be32(out + 0x20 + s * 12u + 4u, off);
+		xuib_put_be32(out + 0x20 + s * 12u + 8u, size);
+		off += size;
+	}
+	xuib_put_be32(out + sec_off[0],
+		      sec_size[0] + add_str - 6u);
+	xuib_put_be16(out + sec_off[0] + 4u, str_count + 4u);
+	/* XuiScene child count token (DATA+19, validated). */
+	out[data_out + 19u] = (uint8_t)(child_old + 1u);
+	*out_len = new_len;
+	*added = true;
+	return true;
+}
+
+/* v8.24 panel branding (Omar screenshot 2026-12-23): the
+ * SmartGlassInfo host scene rendered "Xbox SmartGlass"
+ * heading + SmartGlass logo images. Root cause for the
+ * heading: the shell searched the prefix "Xbox SmartGlass"
+ * and matched inside the body string "Xbox SmartGlass is
+ * available...", so the heading string was never replaced.
+ * Rebuild STRN with exact-string replacements instead:
+ * heading -> "Tether360"; imgSmartGlass path -> stock
+ * Xbox Live network icon; imgTitle path KEPT as
+ * sharedres://XboxSmartGlass_LogoTM.png because the shell
+ * patches that xam sharedres XUIZ entry to Omar's approved
+ * whole white Tether360 logo (mark + text, transparent)
+ * and refuses the whole install if the xam entry does not
+ * match exactly, so the stock SmartGlass logo can never
+ * show. Internal ids (scnSmartGlassInfo,
+ * labelSmartGlassDetails, imgSmartGlass) stay: class/id
+ * lookup may key on them. Section offsets/sizes and the
+ * total are fixed up; DATA/etc copied byte-identical.
+ * Omar 2026-12-23: whole logo, readable size. Stock
+ * imgTitle box is 160x33 (FLOT[13]/[14], imgTitle-only)
+ * at VECT[4]=(156,70), panel x=138 w=574, header bar
+ * y=61 h=52. Widen box to 360x46 and center it:
+ * VECT[4] -> (245,64), box center (425,87) = panel/bar
+ * center. VECT[4] is imgTitle-only.
+ * Refuses unless all three exact strings are present,
+ * VECT[4] is exactly (156,70,0) and FLOT[13]/[14] are
+ * exactly 160/33. */
+bool at_guide_xuib_brand_panel(const uint8_t *scene,
+			       uint32_t len, uint8_t *out,
+			       uint32_t cap, uint32_t *out_len)
+{
+	static const char *from[3] = {
+		"Xbox SmartGlass",
+		"sharedres://XboxSmartGlass_LogoTM.png",
+		"sharedres://ico_74x_SmartGlassMTag.png"
+	};
+	static const char *to[3] = {
+		"Tether360",
+		/* imgTitle: kept; xam entry patched to the
+		 * custom Tether360 logo (see shell). */
+		"sharedres://XboxSmartGlass_LogoTM.png",
+		"sharedres://ico_64x_xboxlive.png"
+	};
+	if (!scene || !out || !out_len || len < 0x50u ||
+	    scene[0] != 'X' || scene[1] != 'U' ||
+	    scene[2] != 'I' || scene[3] != 'B')
+		return false;
+	uint32_t total = xuib_be16(scene + 0x10);
+	uint32_t nsec = xuib_be16(scene + 0x12);
+	if (total != len || nsec == 0u || nsec > 8u ||
+	    0x20u + nsec * 12u > len)
+		return false;
+	uint32_t sec_off[8], sec_size[8];
+	for (uint32_t i = 0; i < nsec; i++) {
+		const uint8_t *p = scene + 0x20 + i * 12u;
+		sec_off[i] = xuiz_be32(p + 4);
+		sec_size[i] = xuiz_be32(p + 8);
+		if (sec_off[i] + sec_size[i] > len ||
+		    (i && sec_off[i] !=
+			  sec_off[i - 1] + sec_size[i - 1]))
+			return false;
+	}
+	if (sec_off[nsec - 1] + sec_size[nsec - 1] != len)
+		return false;
+	const uint8_t *p0 = scene + 0x20;
+	if (p0[0] != 'S' || p0[1] != 'T' || p0[2] != 'R' ||
+	    p0[3] != 'N')
+		return false;
+	const uint8_t *strn = scene + sec_off[0];
+	if (sec_size[0] < 6u ||
+	    xuiz_be32(strn) + 6u != sec_size[0])
+		return false;
+	uint32_t str_count = xuib_be16(strn + 4);
+	/* Pass 1: validate strings, measure new STRN size. */
+	uint32_t pos = 6, new_strn = 6;
+	uint32_t found = 0;
+	for (uint32_t i = 0; i < str_count; i++) {
+		uint32_t start = pos;
+		while (pos < sec_size[0] && strn[pos])
+			pos++;
+		if (pos >= sec_size[0])
+			return false;
+		uint32_t slen = pos - start;
+		uint32_t nlen = slen;
+		for (uint32_t k = 0; k < 3; k++) {
+			uint32_t fl = 0;
+			while (from[k][fl])
+				fl++;
+			bool eq = slen == fl;
+			for (uint32_t j = 0; eq && j < fl; j++)
+				if (strn[start + j] !=
+				    (uint8_t)from[k][j])
+					eq = false;
+			if (eq) {
+				uint32_t tl = 0;
+				while (to[k][tl])
+					tl++;
+				nlen = tl;
+				found |= 1u << k;
+			}
+		}
+		new_strn += nlen + 1u;
+		pos++;
+	}
+	if (pos != sec_size[0] || found != 0x7u)
+		return false;
+	int32_t delta = (int32_t)new_strn - (int32_t)sec_size[0];
+	uint32_t new_len = (uint32_t)((int32_t)len + delta);
+	if (cap < new_len || new_len > 0xFFFFu)
+		return false;
+	/* Pass 2: header, rebuilt STRN, rest identical. */
+	uint32_t o = 0;
+	for (uint32_t i = 0; i < sec_off[0]; i++)
+		out[o++] = scene[i];
+	for (uint32_t i = 0; i < 6u; i++)
+		out[o++] = strn[i];
+	pos = 6;
+	for (uint32_t i = 0; i < str_count; i++) {
+		uint32_t start = pos;
+		while (strn[pos])
+			pos++;
+		uint32_t slen = pos - start;
+		const char *rep = NULL;
+		for (uint32_t k = 0; k < 3; k++) {
+			uint32_t fl = 0;
+			while (from[k][fl])
+				fl++;
+			bool eq = slen == fl;
+			for (uint32_t j = 0; eq && j < fl; j++)
+				if (strn[start + j] !=
+				    (uint8_t)from[k][j])
+					eq = false;
+			if (eq)
+				rep = to[k];
+		}
+		if (rep) {
+			for (uint32_t j = 0; rep[j]; j++)
+				out[o++] = (uint8_t)rep[j];
+		} else {
+			for (uint32_t j = 0; j < slen; j++)
+				out[o++] = strn[start + j];
+		}
+		out[o++] = 0;
+		pos++;
+	}
+	for (uint32_t i = sec_off[0] + sec_size[0]; i < len; i++)
+		out[o++] = scene[i];
+	if (o != new_len)
+		return false;
+	xuib_put_be16(out + 0x10, new_len);
+	uint32_t off = sec_off[0];
+	for (uint32_t s = 0; s < nsec; s++) {
+		uint32_t size = s == 0 ? new_strn : sec_size[s];
+		xuib_put_be32(out + 0x20 + s * 12u + 4u, off);
+		xuib_put_be32(out + 0x20 + s * 12u + 8u, size);
+		off += size;
+	}
+	xuib_put_be32(out + sec_off[0], new_strn - 6u);
+	/* Widen + center imgTitle for the whole logo:
+	 * VECT[4] (156,70,0) -> (245,64,0), FLOT[13]/[14]
+	 * 160/33 -> 360/46. Exact-match refusal. */
+	uint32_t vect_off = 0, flot_off = 0;
+	for (uint32_t s = 0; s < nsec; s++) {
+		const uint8_t *p = scene + 0x20 + s * 12u;
+		if (p[0] == 'V' && p[1] == 'E' && p[2] == 'C' &&
+		    p[3] == 'T') {
+			if (sec_size[s] < 60u)
+				return false;
+			vect_off = sec_off[s] +
+				(s == 0 ? 0u : (uint32_t)delta);
+		}
+		if (p[0] == 'F' && p[1] == 'L' && p[2] == 'O' &&
+		    p[3] == 'T') {
+			if (sec_size[s] < 60u)
+				return false;
+			flot_off = sec_off[s] +
+				(s == 0 ? 0u : (uint32_t)delta);
+		}
+	}
+	if (!vect_off || !flot_off)
+		return false;
+	static const uint8_t icon_pos[12] = {
+		0x43,0x1C,0,0, 0x42,0x8C,0,0, 0,0,0,0
+	}; /* 156.0f, 70.0f, 0.0f BE */
+	for (uint32_t i = 0; i < 12u; i++)
+		if (out[vect_off + 48u + i] != icon_pos[i])
+			return false;
+	if (xuiz_be32(out + flot_off + 52u) != 0x43200000u ||
+	    xuiz_be32(out + flot_off + 56u) != 0x42040000u)
+		return false; /* FLOT[13]=160, FLOT[14]=33 */
+	xuib_put_be32(out + vect_off + 48u, 0x43750000u);
+	/* 245.0f BE */
+	xuib_put_be32(out + vect_off + 52u, 0x42800000u);
+	/* 64.0f BE */
+	xuib_put_be32(out + flot_off + 52u, 0x43B40000u);
+	/* 360.0f BE */
+	xuib_put_be32(out + flot_off + 56u, 0x42380000u);
+	/* 46.0f BE */
+	*out_len = new_len;
+	return true;
 }

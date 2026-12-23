@@ -2,12 +2,12 @@
 // Tether360 v7 SIMULATION harness (host-only, separate from test_core.c).
 //
 // Models three actors around the portable NAT core (nat.c):
-//   TITLE  : Aurora/XNet stack, identity 192.168.1.213/24, gw+DNS
+//   TITLE  : Aurora/XNet stack, identity 192.168.1.50/24, gw+DNS
 //            192.168.1.1, MAC 00:11:22:33:44:55 (test_core vectors).
 //   ROUTER : 192.168.1.1 AA:BB:CC:DD:EE:01; LAN PC 192.168.1.100
 //            AA:BB:CC:DD:EE:02 (FTP peer).
-//   PHONE  : Samsung RNDIS NAT, gw/DNS 10.177.121.180
-//            02:00:00:00:00:01, plugin lease 10.177.121.245,
+//   PHONE  : Samsung RNDIS NAT, gw/DNS 10.20.30.180
+//            02:00:00:00:00:01, plugin lease 10.20.30.245,
 //            own MAC 02:00:00:00:00:02. Phone model: a forwarded
 //            frame gets a reply with src/dst IP+ports swapped,
 //            SA=phone gw MAC, DA=own MAC (what phone NAT returns).
@@ -38,11 +38,11 @@ static int checks, failures, xchecks, xfails, xpasses;
 	printf("XFAIL %s\n", name); } } while (0)
 
 /* ---- fixed vectors (same identities as tests/test_core.c) ---- */
-#define TITLE_IP  0xC0A801D5u /* 192.168.1.213 */
+#define TITLE_IP  0xC0A80132u /* 192.168.1.50 */
 #define ROUTER_IP 0xC0A80101u /* 192.168.1.1   */
 #define PC_IP     0xC0A80164u /* 192.168.1.100 */
-#define PHONE_IP  0x0AB179F5u /* 10.177.121.245 */
-#define PHONE_GW  0x0AB179B4u /* 10.177.121.180 */
+#define PHONE_IP  0x0A141EF5u /* 10.20.30.245 */
+#define PHONE_GW  0x0A141EB4u /* 10.20.30.180 */
 static const uint8_t TITLE_MAC[6]  = {0x00,0x11,0x22,0x33,0x44,0x55};
 static const uint8_t OWN_MAC[6]    = {0x0A,0x82,0x6B,0xA3,0xEB,0x70};
 static const uint8_t GW_MAC[6]     = {0x26,0x46,0xB5,0xF2,0xAB,0xB2};
@@ -310,19 +310,19 @@ static void s4_dhcp_lifecycle(void)
 	 * Model phone offer by patching a discover into an offer. */
 	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x12345678u,2,0,0);
 	f[34]=0;f[35]=67;f[36]=0;f[37]=68;      /* 67->68 */
-	f[26]=10;f[27]=177;f[28]=121;f[29]=180;  /* src phone gw */
+	f[26]=10;f[27]=20;f[28]=30;f[29]=180;  /* src phone gw */
 	f[14+20+8]=2;                            /* BOOTP reply */
-	f[14+20+8+16]=10;f[14+20+8+17]=177;     /* yiaddr .103 */
-	f[14+20+8+18]=121;f[14+20+8+19]=103;
+	f[14+20+8+16]=10;f[14+20+8+17]=20;     /* yiaddr .103 */
+	f[14+20+8+18]=30;f[14+20+8+19]=103;
 	CHECK(at_nat_inbound(&st,f,n,1500)==AT_NAT_RX_DELIVER);
 	CHECK(memcmp(f,TITLE_MAC,6)==0);
 	CHECK(st.cfg.title_phone_ip==0); /* OFFER tentative only v7.1 */
-	CHECK(st.dhcp_tentative_ip==0x0AB17967u);
+	CHECK(st.dhcp_tentative_ip==0x0A141E67u);
 	CHECK(st.rx_dhcp_delivered==1);
 	CHECK(st.rx_nat_delivered==0); /* OFFER never verified */
 	/* Hot-pull renew: src=title_ip unicast -> local identity ACK */
 	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x12345679u,3,TITLE_IP,ROUTER_IP);
-	f[26]=192;f[27]=168;f[28]=1;f[29]=213;  /* src title */
+	f[26]=192;f[27]=168;f[28]=1;f[29]=50;  /* src title */
 	f[30]=192;f[31]=168;f[32]=1;f[33]=1;    /* dst router */
 	{ uint16_t c=eth_ip_checksum(f+14,20); f[24]=0;f[25]=0;
 	  c=eth_ip_checksum(f+14,20); f[24]=(uint8_t)(c>>8); f[25]=(uint8_t)c; }
@@ -337,7 +337,7 @@ static void s4_dhcp_lifecycle(void)
 	CHECK(ip_csum_ok(rep) && l4_csum_ok(rep));
 	/* RELEASE(7)/DECLINE(4): desired NO answer (v6 offers!). */
 	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x1234567Au,1,0,0);
-	f[26]=192;f[27]=168;f[28]=1;f[29]=213;
+	f[26]=192;f[27]=168;f[28]=1;f[29]=50;
 	{ uint32_t i; for (i=0;i+2<n;i++) if (f[i]==53&&f[i+1]==1) f[i+2]=7; }
 	CHECK(at_nat_outbound(&st,f,n,true,3000,rep,sizeof rep,&rlen)
 	       == AT_NAT_TX_FORWARD); /* v7.1 RELEASE forwarded, lease cleared */
@@ -441,8 +441,8 @@ static void s7_replug_lease_change(void)
 	uint32_t rlen, n;
 	cfg_full(&st);
 	roundtrip(&st, 0x01010101u, 6, 12345, 443, 20, 0x01010101u, 1000);
-	/* Phone replug: new lease 10.177.121.103, same gw. */
-	at_nat_set_phone(&st, 0x0AB17967u, PHONE_GW, PHONE_GW,
+	/* Phone replug: new lease 10.20.30.103, same gw. */
+	at_nat_set_phone(&st, 0x0A141E67u, PHONE_GW, PHONE_GW,
 			 0xFFFFFF00u, OWN_MAC, GW_MAC, true);
 	/* Reply to OLD lease: dropped (not_for_us). */
 	n = mk(r,OWN_MAC,GW_MAC,0x01010101u,PHONE_IP,6,443,12345,20); fix_l4(r);
@@ -456,7 +456,7 @@ static void s7_replug_lease_change(void)
 	fix_l4(f);
 	CHECK(at_nat_outbound(&st,f,n,true,3000,rep,sizeof rep,&rlen)
 	      == AT_NAT_TX_FORWARD);
-	CHECK(be32at(f,26)==0x0AB17967u);
+	CHECK(be32at(f,26)==0x0A141E67u);
 	XCHECK("S7 mappings flushed on phone lease change",
 	       at_nat_mapping_count(&st)==1 && st.tx_map_created>=2);
 	/* Ethernet replug: LAN FTP works again, NAT state harmless. */
@@ -553,7 +553,7 @@ static void s9_fragments_icmp_err(void)
 	r[34]=3; r[35]=3; /* port unreachable */
 	{ uint8_t *e=r+42; /* embedded original IP+8 */
 	  memset(e,0,28); e[0]=0x45; e[2]=0; e[3]=48; e[8]=64; e[9]=6;
-	  e[12]=10;e[13]=177;e[14]=121;e[15]=245;   /* phone lease */
+	  e[12]=10;e[13]=20;e[14]=30;e[15]=245;   /* phone lease */
 	  e[16]=1;e[17]=1;e[18]=1;e[19]=1;          /* remote */
 	  e[20]=0x30;e[21]=0x70;                    /* 12400 */
 	  e[22]=0x01;e[23]=0xBB; }                  /* 443 */
@@ -708,7 +708,7 @@ static void s13_inbound_guards(void)
 	 * subnet guess; desired: only if title_phone_ip matches). */
 	n = mk(r,OWN_MAC,GW_MAC,0x01010101u,PHONE_GW,6,443,12345,20); fix_l4(r);
 	CHECK(at_nat_inbound(&st,r,n,2000)==AT_NAT_RX_DROP);
-	n = mk(r,OWN_MAC,GW_MAC,0x01010101u,0x0AB17963u,6,443,12345,20);
+	n = mk(r,OWN_MAC,GW_MAC,0x01010101u,0x0A141E63u,6,443,12345,20);
 	fix_l4(r);
 	XCHECK("S13 inbound to other phone host not delivered to title",
 	       at_nat_inbound(&st,r,n,2000)==AT_NAT_RX_DROP);
@@ -805,7 +805,7 @@ static void s14_fuzz(void)
 		g[12]=0x08; g[14]=0x46;
 		g[16]=(uint8_t)(total>>8); g[17]=(uint8_t)total;
 		g[22]=64; g[23]=6;
-		g[26]=192;g[27]=168;g[28]=1;g[29]=213;
+		g[26]=192;g[27]=168;g[28]=1;g[29]=50;
 		g[30]=1;g[31]=1;g[32]=1;g[33]=1;
 		g[34]=0x07;g[35]=0x04;g[36]=0;g[37]=0; /* NOP options */
 		g[38]=0x30;g[39]=0x39;g[40]=0x01;g[41]=0xBB; /* 12345->443 */
@@ -865,25 +865,25 @@ static void s15_v7_features(void)
 	CHECK(st.cfg.title_dns==0x08080808u && !st.cfg.title_dns_assumed);
 	/* Title on phone subnet (bridge lease .103): ARP who-has
 	 * phone gw forwarded SA=own; reply delivered DA=title. */
-	cfg_full(&st); st.cfg.title_phone_ip=0x0AB17967u;
-	n = mk_arp(f,1,TITLE_MAC,0x0AB17967u,BCAST,PHONE_GW);
+	cfg_full(&st); st.cfg.title_phone_ip=0x0A141E67u;
+	n = mk_arp(f,1,TITLE_MAC,0x0A141E67u,BCAST,PHONE_GW);
 	CHECK(at_nat_outbound(&st,f,n,true,1000,rep,sizeof rep,&rlen)
 	      == AT_NAT_TX_FORWARD && memcmp(f+6,OWN_MAC,6)==0);
 	CHECK(st.tx_arp_forwarded>=1);
-	n = mk_arp(r,2,GW_MAC,PHONE_GW,OWN_MAC,0x0AB17967u);
+	n = mk_arp(r,2,GW_MAC,PHONE_GW,OWN_MAC,0x0A141E67u);
 	memcpy(r,OWN_MAC,6);
 	CHECK(at_nat_inbound(&st,r,n,2000)==AT_NAT_RX_DELIVER);
 	CHECK(memcmp(r,TITLE_MAC,6)==0 && st.rx_arp_delivered>=1);
 	/* Title phone-subnet TCP: L2 translation only, IPs untouched */
-	n = mk(f,GW_MAC,TITLE_MAC,0x0AB17967u,0x01010101u,6,12345,443,20);
+	n = mk(f,GW_MAC,TITLE_MAC,0x0A141E67u,0x01010101u,6,12345,443,20);
 	fix_l4(f);
 	CHECK(at_nat_outbound(&st,f,n,true,3000,rep,sizeof rep,&rlen)
 	      == AT_NAT_TX_FORWARD);
-	CHECK(be32at(f,26)==0x0AB17967u && be32at(f,30)==0x01010101u);
+	CHECK(be32at(f,26)==0x0A141E67u && be32at(f,30)==0x01010101u);
 	CHECK(memcmp(f,GW_MAC,6)==0 && memcmp(f+6,OWN_MAC,6)==0);
 	rn = phone_reply(r,f,n);
 	CHECK(at_nat_inbound(&st,r,rn,4000)==AT_NAT_RX_DELIVER);
-	CHECK(be32at(r,30)==0x0AB17967u && memcmp(r,TITLE_MAC,6)==0);
+	CHECK(be32at(r,30)==0x0A141E67u && memcmp(r,TITLE_MAC,6)==0);
 	/* DNS redirect counter increments exactly once per query */
 	cfg_full(&st);
 	roundtrip(&st, ROUTER_IP, 17, 53000, 53, 29, PHONE_GW, 1000);
@@ -916,18 +916,18 @@ static void s16_wave2(void)
 	CHECK(st.dhcp_xid_outstanding==0x11112222u);
 	CHECK(st.tx_dhcp_bridge>=1);
 	/* REQUEST selecting phone forwarded despite LAN identity */
-	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x11112223u,3,0x0AB17967u,PHONE_GW);
+	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x11112223u,3,0x0A141E67u,PHONE_GW);
 	CHECK(at_nat_outbound(&st,f,n,true,1100,rep,sizeof rep,&rlen)==AT_NAT_TX_FORWARD);
 	/* INFORM not forwarded */
 	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x11112224u,1,0,0);
 	{ uint32_t k; for(k=0;k+2<n;k++) if(f[k]==53&&f[k+1]==1) f[k+2]=8; }
-	f[26]=192;f[27]=168;f[28]=1;f[29]=213;
+	f[26]=192;f[27]=168;f[28]=1;f[29]=50;
 	CHECK(at_nat_outbound(&st,f,n,true,1200,rep,sizeof rep,&rlen)==AT_NAT_TX_REPLY_TO_TITLE);
 	/* inbound DHCP auth: bad src/xid/yiaddr/op rejected, ACK sets */
 	cfg_full(&st); st.dhcp_xid_outstanding=0x2222;
-	n = mk_dhcp_reply(f,0x2222,5,0x0AB17967u,0xC0A80101u);
+	n = mk_dhcp_reply(f,0x2222,5,0x0A141E67u,0xC0A80101u);
 	CHECK(at_nat_inbound(&st,f,n,1000)==AT_NAT_RX_DROP && st.rx_dhcp_reject>=1);
-	n = mk_dhcp_reply(f,0x9999,5,0x0AB17967u,PHONE_GW);
+	n = mk_dhcp_reply(f,0x9999,5,0x0A141E67u,PHONE_GW);
 	CHECK(at_nat_inbound(&st,f,n,1000)==AT_NAT_RX_DROP);
 	n = mk_dhcp_reply(f,0x2222,5,PHONE_IP,PHONE_GW);
 	CHECK(at_nat_inbound(&st,f,n,1000)==AT_NAT_RX_DROP && st.dhcp_collapse>=1);
@@ -935,36 +935,36 @@ static void s16_wave2(void)
 	CHECK(at_nat_inbound(&st,f,n,1000)==AT_NAT_RX_DROP);
 	n = mk_dhcp_reply(f,0x2222,6,0,PHONE_GW);
 	CHECK(at_nat_inbound(&st,f,n,1000)==AT_NAT_RX_DELIVER && st.rx_nat_delivered==0);
-	n = mk_dhcp_reply(f,0x2222,2,0x0AB17967u,PHONE_GW);
+	n = mk_dhcp_reply(f,0x2222,2,0x0A141E67u,PHONE_GW);
 	CHECK(at_nat_inbound(&st,f,n,1000)==AT_NAT_RX_DELIVER);
-	CHECK(st.cfg.title_phone_ip==0 && st.dhcp_tentative_ip==0x0AB17967u);
+	CHECK(st.cfg.title_phone_ip==0 && st.dhcp_tentative_ip==0x0A141E67u);
 	CHECK(st.rx_nat_delivered==0);
-	n = mk_dhcp_reply(f,0x2222,5,0x0AB17967u,PHONE_GW);
+	n = mk_dhcp_reply(f,0x2222,5,0x0A141E67u,PHONE_GW);
 	CHECK(at_nat_inbound(&st,f,n,1000)==AT_NAT_RX_DELIVER);
-	CHECK(st.cfg.title_phone_ip==0x0AB17967u && st.rx_nat_delivered==1);
+	CHECK(st.cfg.title_phone_ip==0x0A141E67u && st.rx_nat_delivered==1);
 	/* ARP own_mac identity: outbound payload, inbound who-has answer */
-	n = mk_arp(f,1,TITLE_MAC,0x0AB17967u,BCAST,PHONE_GW);
+	n = mk_arp(f,1,TITLE_MAC,0x0A141E67u,BCAST,PHONE_GW);
 	CHECK(at_nat_outbound(&st,f,n,true,2000,rep,sizeof rep,&rlen)==AT_NAT_TX_FORWARD);
 	CHECK(memcmp(f+6,OWN_MAC,6)==0 && memcmp(f+22,OWN_MAC,6)==0);
-	n = mk_arp(r,1,GW_MAC,PHONE_GW,OWN_MAC,0x0AB17967u);
+	n = mk_arp(r,1,GW_MAC,PHONE_GW,OWN_MAC,0x0A141E67u);
 	memcpy(r,OWN_MAC,6);
 	CHECK(at_nat_inbound(&st,r,n,2100)==AT_NAT_RX_DELIVER);
 	CHECK(st.rx_arp_req_answered>=1 && r[21]==2);
-	CHECK(memcmp(r+22,OWN_MAC,6)==0 && be32at(r,28)==0x0AB17967u);
+	CHECK(memcmp(r+22,OWN_MAC,6)==0 && be32at(r,28)==0x0A141E67u);
 	CHECK(memcmp(r,GW_MAC,6)==0); /* DA phone sender: shell TXes */
 	/* lease X->0->Y flush + session end clear */
 	cfg_full(&st);
 	roundtrip(&st,0x01010101u,6,13000,443,20,0x01010101u,1000);
-	st.cfg.title_phone_ip=0x0AB17967u;
+	st.cfg.title_phone_ip=0x0A141E67u;
 	at_nat_set_phone(&st,0,0,0,0,OWN_MAC,GW_MAC,false);
 	CHECK(at_nat_mapping_count(&st)==0 && st.cfg.title_phone_ip==0);
-	at_nat_set_phone(&st,0x0AB17968u,PHONE_GW,PHONE_GW,0xFFFFFF00u,OWN_MAC,GW_MAC,true);
+	at_nat_set_phone(&st,0x0A141E68u,PHONE_GW,PHONE_GW,0xFFFFFF00u,OWN_MAC,GW_MAC,true);
 	CHECK(at_nat_mapping_count(&st)==0);
 	at_nat_session_end(&st);
 	CHECK(st.cfg.phone_ip==0 && st.cfg.title_phone_ip==0);
 	/* identity validation */
 	CHECK(at_nat_identity_valid(TITLE_IP,ROUTER_IP,ROUTER_IP,PHONE_IP,0xFFFFFF00u));
-	CHECK(!at_nat_identity_valid(0x0AB17967u,0,0,PHONE_IP,0xFFFFFF00u));
+	CHECK(!at_nat_identity_valid(0x0A141E67u,0,0,PHONE_IP,0xFFFFFF00u));
 	CHECK(!at_nat_identity_valid(0xA9FE0101u,0,0,0,0));
 	CHECK(!at_nat_identity_valid(0x08080808u,0,0,0,0));
 	CHECK(at_nat_identity_valid(TITLE_IP,0xC0A80201u,0,0,0)); /* R8 /16 gw */
@@ -995,8 +995,8 @@ static void s16_wave2(void)
 	r[54]=2;r[55]=4;r[56]=0x05;r[57]=0xB4; fix_l4(r);
 	CHECK(at_nat_inbound(&st,r,n,2000)==AT_NAT_RX_DELIVER);
 	CHECK(be16at(r,56)==1360);
-	cfg_full(&st); st.cfg.title_phone_ip=0x0AB17967u;
-	n = mk(f,GW_MAC,TITLE_MAC,0x0AB17967u,0x01010101u,6,15001,443,24);
+	cfg_full(&st); st.cfg.title_phone_ip=0x0A141E67u;
+	n = mk(f,GW_MAC,TITLE_MAC,0x0A141E67u,0x01010101u,6,15001,443,24);
 	f[46]=0x60; f[47]=0x02; f[54]=2;f[55]=4;f[56]=0x05;f[57]=0xB4; fix_l4(f);
 	CHECK(at_nat_outbound(&st,f,n,true,1000,rep,sizeof rep,&rlen)==AT_NAT_TX_FORWARD);
 	CHECK(be16at(f,56)==1360);
@@ -1084,10 +1084,10 @@ static void s17_v72(void)
 	CHECK(at_nat_outbound(&st,f,n,false,1000,rep,sizeof rep,&rlen)==AT_NAT_TX_REPLY_TO_TITLE);
 	CHECK(st.tx_dhcp_identity>=1 && st.tx_dhcp_starved==0);
 	/* R3 INFORM phone-subnet src -> phone gw/dns */
-	cfg_full(&st); st.cfg.title_phone_ip=0x0AB17967u;
+	cfg_full(&st); st.cfg.title_phone_ip=0x0A141E67u;
 	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x7204,1,0,0);
 	{ uint32_t k; for(k=0;k+2<n;k++) if(f[k]==53&&f[k+1]==1) f[k+2]=8; }
-	f[26]=10;f[27]=177;f[28]=121;f[29]=103;
+	f[26]=10;f[27]=20;f[28]=30;f[29]=103;
 	CHECK(at_nat_outbound(&st,f,n,true,1000,rep,sizeof rep,&rlen)==AT_NAT_TX_REPLY_TO_TITLE);
 	CHECK(be32at(rep,26)==PHONE_GW); /* INFORM ACK src/siaddr phone gw, yiaddr 0 */
 	CHECK(be32at(rep,14+20+8+20)==PHONE_GW);
@@ -1108,8 +1108,8 @@ static void s17_v72(void)
 	CHECK(at_nat_outbound(&st,f,n,true,2000,rep,sizeof rep,&rlen)==AT_NAT_TX_FORWARD);
 	CHECK(be32at(f,30)==PHONE_GW && st.tx_tcp53_nat==1);
 	/* R7 DNS/gw-MAC poison rejected */
-	cfg_full(&st); st.cfg.title_phone_ip=0x0AB17967u;
-	n = mk(f,GW_MAC,TITLE_MAC,0x0AB17967u,PHONE_GW,17,53001,53,29); fix_l4(f);
+	cfg_full(&st); st.cfg.title_phone_ip=0x0A141E67u;
+	n = mk(f,GW_MAC,TITLE_MAC,0x0A141E67u,PHONE_GW,17,53001,53,29); fix_l4(f);
 	at_nat_outbound(&st,f,n,true,1000,rep,sizeof rep,&rlen);
 	CHECK(st.cfg.title_dns==ROUTER_IP);
 	cfg_full(&st);
@@ -1127,22 +1127,22 @@ static void s17_v72(void)
 	CHECK(!at_nat_identity_valid(TITLE_IP,ROUTER_IP,0xA9FE0101u,PHONE_IP,0xFFFFFF00u));
 	/* R9 DHCP ACK is not data credit; NAT reply is */
 	cfg_full(&st); st.dhcp_xid_outstanding=0x7209; st.dhcp_xid_ms=1000;
-	n = mk_dhcp_reply(f,0x7209,5,0x0AB17967u,PHONE_GW);
+	n = mk_dhcp_reply(f,0x7209,5,0x0A141E67u,PHONE_GW);
 	CHECK(at_nat_inbound(&st,f,n,2000)==AT_NAT_RX_DELIVER);
 	CHECK(st.rx_data_delivered==0);
 	roundtrip(&st,0x01010101u,17,53200,123,20,0x01010101u,3000);
 	CHECK(st.rx_data_delivered>=1);
 	/* R10 L2 DA + ARP bridge DA rewrite */
-	cfg_full(&st); st.cfg.title_phone_ip=0x0AB17967u;
-	n = mk(f,OWN_MAC,TITLE_MAC,0x0AB17967u,PHONE_GW,17,53003,53,29); fix_l4(f);
+	cfg_full(&st); st.cfg.title_phone_ip=0x0A141E67u;
+	n = mk(f,OWN_MAC,TITLE_MAC,0x0A141E67u,PHONE_GW,17,53003,53,29); fix_l4(f);
 	CHECK(at_nat_outbound(&st,f,n,true,1000,rep,sizeof rep,&rlen)==AT_NAT_TX_FORWARD);
 	CHECK(memcmp(f,GW_MAC,6)==0 && st.tx_l2_da_rewritten>=1);
-	n = mk_arp(f,1,TITLE_MAC,0x0AB17967u,ROUTER_MAC,PHONE_GW);
+	n = mk_arp(f,1,TITLE_MAC,0x0A141E67u,ROUTER_MAC,PHONE_GW);
 	memcpy(f,ROUTER_MAC,6); /* stale DA */
 	CHECK(at_nat_outbound(&st,f,n,true,2000,rep,sizeof rep,&rlen)==AT_NAT_TX_FORWARD);
 	CHECK(memcmp(f,BCAST,6)==0 && st.tx_arp_da_rewritten>=1);
 	/* P2 DECLINE hygiene + xid track */
-	cfg_full(&st); st.cfg.title_phone_ip=0x0AB17967u;
+	cfg_full(&st); st.cfg.title_phone_ip=0x0A141E67u;
 	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x7210,1,0,0);
 	{ uint32_t k; for(k=0;k+2<n;k++) if(f[k]==53&&f[k+1]==1) f[k+2]=4; }
 	f[14+20+8+3]=5; /* hops */
@@ -1151,22 +1151,22 @@ static void s17_v72(void)
 	CHECK(st.dhcp_xid_outstanding==0x7210 && st.tx_decline_release_fwd==1);
 	/* P2 inbound auth variant src0+opt54, xid expiry */
 	cfg_full(&st); st.dhcp_xid_outstanding=0x7211; st.dhcp_xid_ms=1000;
-	n = mk_dhcp_reply(f,0x7211,2,0x0AB17967u,PHONE_GW);
+	n = mk_dhcp_reply(f,0x7211,2,0x0A141E67u,PHONE_GW);
 	f[26]=f[27]=f[28]=f[29]=0; /* src 0, siaddr=phone gw */
-	f[62]=10;f[63]=177;f[64]=121;f[65]=180;
+	f[62]=10;f[63]=20;f[64]=30;f[65]=180;
 	CHECK(at_nat_inbound(&st,f,n,2000)==AT_NAT_RX_DELIVER);
 	cfg_full(&st); st.dhcp_xid_outstanding=0x9999; st.dhcp_xid_ms=1000;
-	n = mk_dhcp_reply(f,0x7212,5,0x0AB17967u,PHONE_GW);
+	n = mk_dhcp_reply(f,0x7212,5,0x0A141E67u,PHONE_GW);
 	CHECK(at_nat_inbound(&st,f,n,40000)==AT_NAT_RX_DELIVER);
 	CHECK(st.rx_dhcp_xid_expired==1);
 	/* P2 mask change drops title_phone outside subnet */
-	cfg_full(&st); st.cfg.title_phone_ip=0x0AB17967u;
+	cfg_full(&st); st.cfg.title_phone_ip=0x0A141E67u;
 	at_nat_set_phone(&st,PHONE_IP,PHONE_GW,PHONE_GW,0xFFFFFF80u,OWN_MAC,GW_MAC,true);
 	CHECK(st.cfg.title_phone_ip==0);
 	/* P2 ARP answer rate limit */
-	cfg_full(&st); st.cfg.title_phone_ip=0x0AB17967u;
+	cfg_full(&st); st.cfg.title_phone_ip=0x0A141E67u;
 	{ uint32_t i, delivered=0;
-	  for(i=0;i<8;i++){ n=mk_arp(r,1,GW_MAC,PHONE_GW,OWN_MAC,0x0AB17967u);
+	  for(i=0;i<8;i++){ n=mk_arp(r,1,GW_MAC,PHONE_GW,OWN_MAC,0x0A141E67u);
 	    memcpy(r,OWN_MAC,6);
 	    if(at_nat_inbound(&st,r,n,5000)==AT_NAT_RX_DELIVER) delivered++; }
 	  CHECK(delivered==4 && st.rx_arp_answer_rate_limited==4); }
@@ -1253,7 +1253,7 @@ static void s18_v73(void)
 	CHECK(at_nat_outbound(&st,f,n,false,2500,rep,sizeof rep,&rlen)==AT_NAT_TX_REPLY_TO_TITLE);
 	CHECK(!st.arp_gate_open && st.tx_gate_repeat_arp==0);
 	/* F1 LAN success closes gate + title-phone bypass */
-	cfg_full(&st); st.cfg.title_phone_ip=0x0AB17967u; st.title_phone_ms=1000;
+	cfg_full(&st); st.cfg.title_phone_ip=0x0A141E67u; st.title_phone_ms=1000;
 	n = mk(f,PC_MAC,TITLE_MAC,TITLE_IP,PC_IP,6,21,50000,20); fix_l4(f);
 	CHECK(at_nat_outbound(&st,f,n,false,2000,rep,sizeof rep,&rlen)==AT_NAT_TX_LOCAL_ONLY);
 	CHECK(st.bypass_blocked && !at_nat_title_phone_fresh(&st,2000));
@@ -1275,14 +1275,14 @@ static void s18_v73(void)
 	at_nat_session_end(&st);
 	CHECK(!st.dhcp_gate_open && st.tx_gate_close_session==1);
 	/* F1 tentative/title-phone bypass expiry */
-	cfg_full(&st); st.dhcp_tentative_ip=0x0AB17967u; st.dhcp_tentative_ms=1000;
+	cfg_full(&st); st.dhcp_tentative_ip=0x0A141E67u; st.dhcp_tentative_ms=1000;
 	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x7308,1,0,0);
 	CHECK(at_nat_outbound(&st,f,n,false,2000,rep,sizeof rep,&rlen)==AT_NAT_TX_FORWARD);
 	CHECK(!st.dhcp_gate_open); /* bypass does not latch */
 	st.dhcp_discover_count=0; /* isolate bypass expiry from repeat */
 	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x7308,1,0,0);
 	CHECK(at_nat_outbound(&st,f,n,false,40000,rep,sizeof rep,&rlen)==AT_NAT_TX_LOCAL_ONLY);
-	cfg_full(&st); st.cfg.title_phone_ip=0x0AB17967u; st.title_phone_ms=1000;
+	cfg_full(&st); st.cfg.title_phone_ip=0x0A141E67u; st.title_phone_ms=1000;
 	n = eth_build_dhcp(f,sizeof f,TITLE_MAC,0x7309,1,0,0);
 	CHECK(at_nat_outbound(&st,f,n,false,2000,rep,sizeof rep,&rlen)==AT_NAT_TX_FORWARD);
 	st.dhcp_discover_count=0;
@@ -1319,20 +1319,20 @@ static void s18_v73(void)
 	CHECK(st.tx_tcp53_nat==1);
 	at_nat_tx_failed(&st);
 	CHECK(st.tx_tcp53_nat==0);
-	cfg_full(&st); st.cfg.title_phone_ip=0x0AB17967u; st.title_phone_ms=1000;
-	n = mk(f,OWN_MAC,TITLE_MAC,0x0AB17967u,PHONE_GW,17,53003,53,20); fix_l4(f);
+	cfg_full(&st); st.cfg.title_phone_ip=0x0A141E67u; st.title_phone_ms=1000;
+	n = mk(f,OWN_MAC,TITLE_MAC,0x0A141E67u,PHONE_GW,17,53003,53,20); fix_l4(f);
 	CHECK(at_nat_outbound(&st,f,n,true,1000,rep,sizeof rep,&rlen)==AT_NAT_TX_FORWARD);
 	CHECK(st.tx_l2_da_rewritten==1);
 	at_nat_tx_failed(&st);
 	CHECK(st.tx_l2_da_rewritten==0);
 	/* F7 unsolicited L2 delivered, no credit; solicited credits */
-	cfg_full(&st); st.cfg.title_phone_ip=0x0AB17967u; st.title_phone_ms=1000;
-	n = mk(r,OWN_MAC,GW_MAC,0x01010101u,0x0AB17967u,17,123,53000,20); fix_l4(r);
+	cfg_full(&st); st.cfg.title_phone_ip=0x0A141E67u; st.title_phone_ms=1000;
+	n = mk(r,OWN_MAC,GW_MAC,0x01010101u,0x0A141E67u,17,123,53000,20); fix_l4(r);
 	CHECK(at_nat_inbound(&st,r,n,2000)==AT_NAT_RX_DELIVER);
 	CHECK(st.rx_data_delivered==0);
-	n = mk(f,GW_MAC,TITLE_MAC,0x0AB17967u,0x01010101u,17,53000,123,20); fix_l4(f);
+	n = mk(f,GW_MAC,TITLE_MAC,0x0A141E67u,0x01010101u,17,53000,123,20); fix_l4(f);
 	CHECK(at_nat_outbound(&st,f,n,true,3000,rep,sizeof rep,&rlen)==AT_NAT_TX_FORWARD);
-	n = mk(r,OWN_MAC,GW_MAC,0x01010101u,0x0AB17967u,17,123,53000,20); fix_l4(r);
+	n = mk(r,OWN_MAC,GW_MAC,0x01010101u,0x0A141E67u,17,123,53000,20); fix_l4(r);
 	CHECK(at_nat_inbound(&st,r,n,4000)==AT_NAT_RX_DELIVER);
 	CHECK(st.rx_data_delivered==1);
 	/* F7 ICMP-error via mapping credits rx_data */

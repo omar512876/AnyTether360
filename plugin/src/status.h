@@ -109,12 +109,16 @@ typedef enum {
  *     not when forwarding is verified; the panel watches
  *     forwarding_active for that.
  *   FORWARDING_OFF: park forwarding to pass-through (existing
- *     teardown path) while keeping the phone session alive. */
+ *     teardown path) while keeping the phone session alive.
+ *   REBOOT: reboot the console via HalReturnToFirmware(1)
+ *     (HalRebootRoutine, never power-off). Cmd-file only,
+ *     fresh boot_id+seq required, logged before reboot. */
 typedef enum {
 	AT_STATUS_CMD_NONE = 0,
 	AT_STATUS_CMD_RECONNECT,
 	AT_STATUS_CMD_FORWARDING_ON,
-	AT_STATUS_CMD_FORWARDING_OFF
+	AT_STATUS_CMD_FORWARDING_OFF,
+	AT_STATUS_CMD_REBOOT /* reboot console (never power off) */
 } AtStatusCommand;
 
 typedef enum {

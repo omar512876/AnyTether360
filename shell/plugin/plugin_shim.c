@@ -67,11 +67,23 @@ bool aw_write_file_home_once(const char *name, const void *buf, uint32_t len)
 {
 	HANDLE f;
 	if (!aw_open_dir(aw_home_dir, name, true, &f)) return false;
+	/* Chunked: bulk dumps (hud/xam images) exceed one
+	 * NtWriteFile comfortably; sync file pointer advances. */
+	uint32_t done = 0;
+	NTSTATUS st = 0;
+	while (done < len) {
+		IO_STATUS_BLOCK io = { 0, 0 };
+		uint32_t chunk = len - done;
+		if (chunk > 65536u) chunk = 65536u;
+		st = NtWriteFile(f, 0, 0, 0, &io,
+				 (const uint8_t *)buf + done, chunk, 0);
+		if (!NT_SUCCESS(st) || !io.information) break;
+		done += (uint32_t)io.information;
+	}
 	IO_STATUS_BLOCK io = { 0, 0 };
-	NTSTATUS st = NtWriteFile(f, 0, 0, 0, &io, buf, len, 0);
 	NtFlushBuffersFile(f, &io);
 	NtClose(f);
-	return NT_SUCCESS(st);
+	return NT_SUCCESS(st) && done == len;
 }
 bool aw_write_file_home(const char *name, const void *buf, uint32_t len)
 {
@@ -345,7 +357,7 @@ bool aw_delete_file(const char *name)
 #define AW_LOG_TAIL_BYTES (64u * 1024u)
 static const char *aw_log_path;
 static uint32_t aw_log_lock;
-static char aw_log_ring[8192];
+static char aw_log_ring[32768]; /* v8.3: 8 KB -> 32 KB tail */
 static uint32_t aw_log_ring_len;
 static bool aw_log_dirty; /* ring newer than snapshot file */
 static uint32_t aw_log_file_bytes; /* estimated live log size */
@@ -455,7 +467,12 @@ void aw_plugin_log(const char *fmt, ...)
 	va_list ap; va_start(ap, fmt);
 	int n = _vsnprintf(line, sizeof line - 1, fmt, ap);
 	va_end(ap);
-	if (n < 0 || n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+	if (n < 0 || n > (int)sizeof line - 1) {
+		/* v8.3: mark truncation instead of silently
+		 * cutting evidence mid-token. */
+		n = (int)sizeof line - 1;
+		memcpy(line + n - 10, "...[trunc]", 10);
+	}
 	line[n] = '\n';
 	while (__sync_lock_test_and_set(&aw_log_lock, 1)) { }
 	if ((uint32_t)n + 1 > sizeof aw_log_ring) {
@@ -471,9 +488,9 @@ void aw_plugin_log(const char *fmt, ...)
 	memcpy(aw_log_ring + aw_log_ring_len, line, (uint32_t)n + 1);
 	aw_log_ring_len += (uint32_t)n + 1;
 	aw_log_dirty = true;
-	aw_log_file_bytes += (uint32_t)n + 1;
 	if (aw_log_path &&
-	    at_ns_log_rotate_due(aw_log_file_bytes, AW_LOG_MAX_BYTES)) {
+	    at_ns_log_rotate_due(aw_log_file_bytes + (uint32_t)n + 1,
+				 AW_LOG_MAX_BYTES)) {
 		/* In-boot rotation keyed on estimated FILE
 		 * size, not bytes appended this boot: boot-only
 		 * rotation let the log reach 290 KB (v8 log
@@ -502,9 +519,15 @@ void aw_plugin_log(const char *fmt, ...)
 			FILE_NETWORK_OPEN_INFORMATION info;
 			st = NtQueryInformationFile(f, &io, &info, sizeof info,
 				FILE_NETWORK_OPEN_INFORMATION_CLASS);
-			if (NT_SUCCESS(st))
-				NtWriteFile(f, 0, 0, 0, &io, line,
+			if (NT_SUCCESS(st)) {
+				st = NtWriteFile(f, 0, 0, 0, &io, line,
 					(uint32_t)n + 1, &info.end_of_file);
+				/* v8.3: count only bytes actually
+				 * written; failed writes no longer
+				 * drift rotation timing. */
+				if (NT_SUCCESS(st))
+					aw_log_file_bytes += io.information;
+			}
 			NtClose(f);
 		}
 	}
@@ -512,7 +535,7 @@ void aw_plugin_log(const char *fmt, ...)
 }
 void aw_log_snapshot_write(void)
 {
-	static char snap[8192];
+	static char snap[32768];
 	uint32_t len;
 	while (__sync_lock_test_and_set(&aw_log_lock, 1)) { }
 	if (!aw_log_dirty) {
