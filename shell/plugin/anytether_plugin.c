@@ -1,68 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 v2 resident DashLaunch plugin: Samsung Android USB
-// Ethernet tethering (RNDIS) for the PeerSlop Xbox 360 (kernel 17559).
-//
-// Infrastructure adapted from AnyWiFi360 v85 (Omar's own GPL project):
-// the Usbd DPC call ring (never call Usbd from the plugin thread),
-// synchronous add/remove on Usbd's DPC with an endpoint close chain,
-// stage/log/heartbeat files, disable flag, boot guard, boot-plugged
-// rescan. The MT7601/WPA/scan layer is gone: the phone is the network
-// (DHCP server + NAT gateway), this plugin speaks RNDIS + DHCP/ARP/ICMP.
-//
-// USB callbacks run on Usbd's DPC: they record flags/data only, never
-// log or do file I/O. The plugin thread does everything else.
-//
-// v1 phone link PROVEN on Omar's console (04E8:6864 RNDIS, DHCP
-// 10.177.121.108 gw 10.177.121.180, ping 4/4; interrupt endpoint
-// open fails 0xC0051010, polling fallback proven). v2 adds staged
-// netstack forwarding (default OFF): host-verified + xsdk-built,
-// console-unverified. Stage C forwarding is NOT proven.
-// v5 (2026-12-22): v4 Stage C activated, forwarded 30 frames and
-// auto-reverted, but Ethernet/FTP never recovered until manual
-// reboot and users stayed 0. Fixes: never eat an Xmit frame we
-// cannot complete (unknown sender -> original carries it), real
-// revert teardown (unclaim XAM UsbEnet bit, flush TX slots),
-// GetLinkState mask queries merge instead of masking Ethernet,
-// and title-range CNicUser validation (hw user at 0x3A0C6B88 was
-// rejected by the kernel-only pointer gate in every version).
-// v7 (host-only max-effort, hardware off): boot/bridge flow first
-// (NetUsb360 proven model: XNet DHCPs over USB, no NAT) — title
-// DHCP discover forwarded to phone when no LAN identity, phone
-// DHCP reply delivered by chaddr, ARP bridge, identity persistence
-// across boots, assumed gw/dns seeding, MSS clamp, fragment +
-// generic-proto NAT, ICMP-error reverse NAT, bigger sample ring,
-// plain-English stage, revert extension on real NAT/DHCP traffic.
-// v8.2 (host-only, console-unverified): ONLINE/STALE flicker
-// fix on top of v8.1-guide. Publish cadence on the real clock
-// (ns_tick_ms; g_ms sleep-counting slipped seconds behind
-// log/USB bursts), ui_poll before netstack/guide in pump,
-// publish before the log snapshot, no flush for the status
-// file, rename re-arm + non-truncating fallback, Manager
-// hysteresis (suspect >3 s, stale >8 s + >=3 polls, command
-// gate >3 s), publish/read/TX counters. Flow B forwarding
-// classification/gating unchanged; TX changes are accounting
-// only (drained/local_only/nat_drop/reply_title, depth gauge
-// + invariant, orig_called/ret0/retNZ replacing the dead
-// completed/no-complete pair, tx_arp_lan_local,
-// tx_skip_lan_hook not counted mirrored).
-// v8.0-ui (host-only, console-unverified): Metro interface layer
-// on top of the PROVEN v7.3 forwarding. Status publish + command
-// poll (plugin/src/status.c) behind anytether_ui.txt (absent =
-// off, v7.3 behaviour), toasts behind anytether_toast.txt with
-// the XNotifyQueueUI call compile-guarded off, read-only Guide
-// probe behind anytether_guide_probe.txt. Forwarding paths are
-// untouched except a TX byte counter, a ping send tick, and a
-// user forwarding-off latch checked in netstack_set_link (all
-// inert by default). Manager title: shell/manager/.
-// v6: v5 force-revert PASS (users=1, FTP alive) but real Ethernet-
-// pull Aurora no-internet: title kept router-subnet identity while
-// phone NAT routes only its DHCP subnet. v6 adds in-plugin IPv4 NAT
-// (title IP preserved, LAN frames never to phone, DNS redirect,
-// ARP proxy + identity-preserving DHCP answer when wired-down),
-// frame-class diagnostics, bigger priority TX queue, wired link
-// transition detection (pull -> link cycle + NAT; replug -> teardown
-// so Ethernet/FTP recover), plugin lease renew/ARP unparked (NAT
-// identity is the plugin lease), stricter verified definition.
+// AnyTether360 resident DashLaunch plugin: phone USB tethering
+// (RNDIS) for the PeerSlop Xbox 360 (kernel 17559). The phone is
+// the network (DHCP server + NAT gateway); this plugin speaks
+// RNDIS + DHCP/ARP/ICMP and forwards frames to the console stack.
+// USB infrastructure adapted from AnyWiFi360 (Omar's own GPL
+// project): Usbd DPC call ring, synchronous add/remove on Usbd's
+// DPC, endpoint close chain, stage/log files, boot guard.
+// USB callbacks run on Usbd's DPC: flags/data only, never log or
+// file I/O. The plugin thread does everything else.
+// Forwarding is default OFF (stage file, docs/flags.md), stage C
+// auto-reverts unless forwarding verifies, and a boot guard
+// disables netstack after unclean boots. Never load AnyWiFi360
+// and AnyTether360 together.
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -182,9 +131,8 @@ static void sleep_ms(uint32_t ms)
 	KeDelayExecutionThread(0, 0, &interval);
 }
 
-/* Netstack forwarding v2 (docs/netstack-plan.md): staged detours
- * ported from AnyWiFi360, default OFF. Flag file absent = none of
- * it runs and v1 behaviour is intact. Block is after pump(). */
+/* Netstack forwarding: staged detours, default OFF. Flag file
+ * absent = none of it runs. Block is after pump(). */
 static volatile bool g_netstack_enabled;
 static volatile bool g_link_active;
 static volatile bool g_netstack_installed;
@@ -1327,7 +1275,7 @@ static bool pump(uint32_t gen, uint32_t ms)
 	}
 }
 
-// ---- v2 netstack forwarding (docs/netstack-plan.md) ----
+// ---- netstack forwarding ----
 // Ported from AnyWiFi360 v85 netstack block (Omar's own GPL project;
 // clean-room there from docs/netstack.md facts, no NetUsb360/CUsbEnet
 // code). Stage A detours 10/10 and the 120 s force-revert are PROVEN
@@ -3828,7 +3776,7 @@ log_snapshot:
  * and needs its own console session (PeerSlop already patches
  * the Guide; thunk targets must be compared against these
  * xam export addresses before anything is touched). See
- * docs/v8-ui.md for the staged plan. */
+ * docs/flags.md. */
 /* Defined with the Guide spike below; old-probe precedence
  * (P1): anytether_guide.txt present (any content, incl.
  * off/invalid) wins and the old probe never runs; the old

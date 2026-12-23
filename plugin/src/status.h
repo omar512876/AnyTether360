@@ -1,95 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 status API (Track 2, visual interface): portable C99,
-// host-tested, no allocation, no floating point, no I/O.
-//
-// Purpose: one snapshot type shared by the resident DashLaunch
-// plugin (producer), the Manager title and the Guide ->
-// Media -> AnyTether360 panel scene (consumers), plus the pure
-// logic around it: state derivation from raw plugin facts, a
-// windowed wrap-safe rate calculator, UI string formatting, and
-// the versioned text formats used for IPC. The shell owns all
-// actual file I/O and all hardware state; this layer only
-// transforms values it is handed, so it can be tested on host
-// and reused unchanged by plugin, Manager and Guide code.
-//
-// IPC design (plugin -> Manager / plugin -> Guide scene):
-//   Files, not shared memory:
-//     anytether_status.txt  plugin writes, Manager/Guide read
-//     anytether_cmd.txt     Manager/Guide write, plugin reads
-//   both in the plugin home directory (the folder beside
-//   AnyTether360.log that the existing stage/alive/identity
-//   files already use, so every consumer has exactly one known
-//   place to look and FTP debugging keeps working).
-//
-//   Why not shared memory: the plugin, the Manager title and
-//   the Guide (XAM/XUI) scene live in different address spaces /
-//   title contexts. There is no known, proven shared-section
-//   mechanism a DashLaunch plugin can publish that a title and
-//   the Guide can both map, and inventing one would couple the
-//   panel to plugin load addresses and lifetime (a stale pointer
-//   after plugin unload or title switch is a freeze risk on a
-//   console where freezes are the main failure mode). Files are
-//   the proven pattern in this project already
-//   (anytether_stage.txt, anytether_plugin_alive.txt,
-//   anytether_identity.txt, anytether_disable.txt,
-//   anytether_force_revert.txt), they survive title switches,
-//   and at 1 Hz with a <1 KB payload the cost is negligible
-//   next to forwarding. 1 s latency is fine for a status panel.
-//
-//   Atomicity: the writer serialises into a fixed buffer and
-//   publishes with the shim's atomic write (write
-//   "<name>.tmp", rename over "<name>"; v8.2: no flush for
-//   this ephemeral file, rename retried periodically after
-//   sharing refusals instead of latching off, and the
-//   fallback overwrite is non-truncating FILE_OPEN_IF +
-//   write-at-0 + set-EOF so a reader never sees an empty
-//   file). The format also ends with an "end=1" sentinel, so
-//   even a torn fallback overwrite is detected by the parser
-//   and the consumer keeps its last good snapshot instead of
-//   rendering half a state.
-//
-//   Freshness: updated_ms is the plugin's own tick (g_ms), not
-//   a wall clock, so consumers must not compare it against
-//   their own clock. Publish cadence is driven by the real
-//   clock (ns_tick_ms) in the shell; g_ms remains the facts
-//   clock inside the snapshot. A consumer detects a
-//   dead/stale plugin by seq not advancing, with v8.2
-//   hysteresis in ui_model (suspect >3 s, stale >8 s +
-//   >=3 no-advance polls, commands gated at >3 s), and
-//   detects a plugin restart by boot_id changing.
-//
-//   Commands: deletion of consumed files does not reliably
-//   stick on this console (boot-guard lesson), so commands are
-//   deduplicated by (boot_id, seq), never by deleting the file:
-//   the Manager echoes the boot_id from the status it read and
-//   a strictly increasing seq; the plugin ignores a command
-//   whose boot_id is not its own (stale file from a previous
-//   boot) or whose seq it has already processed, and
-//   acknowledges the last processed command in the next status
-//   snapshot (last_cmd_seq / last_cmd / last_cmd_result). The
-//   plugin polls the command file from its own thread only
-//   (never a DPC or forwarding hook), at the same 1 Hz cadence
-//   as status publishing, and applies commands at a safe point
-//   in that thread. Best-effort delete after consuming is fine
-//   as cleanup but is never load-bearing.
-//
-//   Publishing cadence: throttled to 1 Hz, off the forwarding
-//   path (plugin thread idle/pump loops only; never
-//   rx_dispatch, tx_eth, netstack_rx_deliver or any hook), with
-//   an immediate publish allowed on a state/reason change so
-//   the panel reacts promptly to plug/unplug. See
-//   at_status_should_publish().
-//
-// State model: ONLINE means the phone link itself is verified
-// (DHCP ACK lease + gateway MAC + fresh gateway ping reply,
-// the existing link gate). Whether title traffic is actually
-// being forwarded over it is reported separately
-// (forwarding_enabled / forwarding_active), because Flow B can
-// also put the title on the phone subnet directly
-// (title_phone_ip) and because the user can toggle forwarding
-// off while the phone stays connected; folding forwarding into
-// ONLINE would make "forwarding off" look like "connecting
-// forever".
+// Status snapshot + IPC formats shared by plugin, Manager and
+// Guide panel. Portable C99, host-tested, no I/O: the shell owns
+// files and hardware state. IPC is files in the plugin home dir
+// (anytether_status.txt plugin->Manager, anytether_cmd.txt back):
+// no proven shared-section mechanism exists across these title
+// contexts, and a stale pointer is a freeze risk. Writes are
+// atomic (tmp+rename, non-truncating fallback) and the format ends
+// with end=1 so torn reads are rejected. Freshness is seq
+// advancing (suspect >3 s, stale >8 s + 3 polls, commands gated
+// >3 s); boot_id change means plugin restart.
 #ifndef ANYTETHER_STATUS_H
 #define ANYTETHER_STATUS_H
 

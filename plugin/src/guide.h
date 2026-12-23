@@ -1,40 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 Guide row spike (Track 1): pure logic for the
-// Guide -> Media -> AnyTether360 row + white/green Metro panel.
-//
-// Portable C99, no allocation, no floating point, no I/O: the
-// shell (shell/plugin) owns flag/guard files, hud memory, hooks
-// and controller polling; everything decidable on host lives
-// here and is pinned by tests/test_guide.c.
-//
-// Mechanism (research: v8-guide-research.md, clean-room facts
-// only): there is no Guide extension API. The achievable shape
-// is a repurposed stock Media row: intercept hud.xex's imports
-// of xam.xex ordinals 714 (XamShowMessageBoxUI, identified),
-// 745 (unidentified) and the chained xam@421 fallback that
-// catches the Windows Media Center launch, suppress the stock
-// action, and show our own overlay panel. PeerSlop already
-// patches the Guide on the target console, so every stage is
-// flag-gated (anytether_guide.txt, default OFF), boot-guarded
-// with a persisted freeze blacklist, and refuses to patch
-// anything it cannot attribute.
-//
-// Staged modes, parsed from the flag file content:
-//   0 / off    nothing (absent file = off = v8.0-ui behaviour)
-//   1 / probe  read-only: resolve ordinals, scan hud import
-//              thunks/slots, log discriminators, patch nothing
-//   2 / row    probe + intercept hooks, log hits, always
-//              chain-call the original (answers: which ordinal
-//              the Media row click reaches, with what args)
-//   3 / panel  row + suppress the xam@421 (WMC) launch and
-//              open the Metro panel model ONLY when a pinned
-//              Guide-open + caller/args signature matches
-//              (P0-3). Until row-mode logs pin that signature
-//              the signature is unpinned and panel mode must
-//              NOT suppress: it logs + chains exactly like
-//              row, so the staged test stays possible and no
-//              unknown-context hit can break. 714/745 always
-//              pass through.
+// Guide -> Media row, pure logic (host-tested, no I/O). No Guide
+// extension API exists: repurpose a stock Media row by intercepting
+// hud.xex imports of xam ordinals 714/745/421. Flag-gated
+// (anytether_guide.txt, default OFF), boot-guarded, refuses to
+// patch anything it cannot attribute. Modes: 0/off nothing,
+// 1/probe read-only scan, 2/row intercept+log+always chain,
+// 3/panel suppress xam@421 only on a pinned signature (currently
+// unpinned, so panel logs+chains like row; 714/745 always chain).
 #ifndef ANYTETHER_GUIDE_H
 #define ANYTETHER_GUIDE_H
 

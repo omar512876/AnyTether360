@@ -1,32 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnyTether360 v7.3 title-IP identity layer (v6 + boot-flow/DNS/MSS/fragment/ICMP-error hardening) (portable C99, host-tested).
-//
-// Problem proven on console in v5: Stage C forwarding moves frames
-// both ways (tx mirrored 93, rx delivered 12, users=1), but Aurora
-// still says no internet on Ethernet-pull. The title stack keeps its
-// router-subnet identity (e.g. 192.168.1.50, gateway/DNS = router)
-// while the phone NAT only routes its own DHCP subnet
-// (10.177.121.0/24, plugin lease .245, gateway .180). Mirrored frames
-// carried the router-subnet source IP into the phone NAT, so replies
-// could never be routed back to a title that also ARPs/DNSes for a
-// gateway that does not exist on the phone link.
-//
-// v6 keeps the title identity exactly as-is (so LAN/FTP and the
-// title IP config never change) and translates at the plugin:
-//   outbound off-LAN IPv4: src title_ip -> plugin lease IP,
-//     SA title_mac -> own_mac, DA -> phone gateway MAC; DNS to the
-//     title gateway is redirected to the phone DNS/gateway.
-//   inbound: only NAT-mapping matches are delivered, dst lease ->
-//     title_ip, DA title_mac, SA = learned title-gateway MAC.
-//   ARP who-has title gateway: proxy reply (own_mac) when the
-//     caller says the wired link is down/unknown.
-//   Title DHCP: never forwarded to the phone (would fight the
-//     plugin lease); answered locally with the SAME title identity
-//     (title_ip/mask/gateway/DNS) so the config survives cable-out.
-//   LAN-destination frames are never sent to the phone (original
-//     Ethernet path only) — FTP replies stay off the phone link.
-// All decisions/counters here; the shell owns hooks, queues, RNDIS
-// and RecvCb delivery. No allocation, no I/O.
+// Title-IP identity layer (portable C99, host-tested, no I/O).
+// The title keeps its LAN identity; outbound off-LAN frames are
+// NATed to the plugin phone lease, inbound only mapping matches
+// are delivered back, LAN frames never go to the phone, DNS to
+// the title gateway redirects to the phone, ARP for the gateway
+// is proxied when wired-down, and title DHCP is answered locally
+// with the same identity or bridged to the phone for a
+// phone-subnet lease (Flow B). Shell owns hooks/queues/RNDIS.
 #ifndef ANYTETHER_NAT_H
 #define ANYTETHER_NAT_H
 
