@@ -74,18 +74,6 @@ by: [@omar512876](https://github.com/omar512876)
 Other phones and setups may work, but they are not claimed as
 tested.
 
-## Build
-
-Host tests:
-
-```sh
-make test
-make sim
-```
-
-Building the Xbox 360 `.xex` needs the open-source xsdk
-toolchain. See [docs/build.md](docs/build.md).
-
 ## Licence
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
