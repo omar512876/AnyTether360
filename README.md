@@ -6,7 +6,7 @@ Use your phone's USB tethering as the internet connection for a
 homebrew Xbox 360.
 
 Plug the phone into the console, turn on USB tethering, and the
-Xbox gets online through the phone. A **Tether360** row in
+Xbox gets online through the phone. Access **Tether360** in
 **Guide → Settings** opens a panel inside the Guide showing the
 connection status, phone, IP addresses, download/upload rates,
 and session data. Press **B** to go back.
@@ -49,7 +49,6 @@ by: [@omar512876](https://github.com/omar512876)
 6. Set the dashboard wired IP and DNS settings to **Automatic**.
 7. Reboot.
 
-Never load Tether360 and AnyWiFi360 at the same time.
 
 ## Use
 
@@ -58,12 +57,6 @@ Never load Tether360 and AnyWiFi360 at the same time.
 3. Wait for the console to come online through the phone.
 4. Open **Guide → Settings → Tether360** to see the status.
 
-Nothing appears in the dashboard wireless settings; that is
-expected.
-
-Inbound connections from your home network do not reach the
-console while it is behind the phone connection. Outbound
-internet access is the intended use.
 
 ## Disable or recover
 
@@ -97,5 +90,3 @@ toolchain. See [docs/build.md](docs/build.md).
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
 
-Developed with AI assistance and tested on real hardware by
-the author. See [AI-DISCLOSURE.md](AI-DISCLOSURE.md).
