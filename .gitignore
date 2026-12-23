@@ -1,0 +1,22 @@
+# Build outputs
+build/
+*.xex
+*.elf
+*.obj
+*.o
+*.a
+*.zip
+
+# Console runtime files / logs (never publish)
+*.log
+anytether_*.txt
+AnyTether360.log
+
+# Local config / firmware (never publish)
+*.cfg
+*.bin
+
+# Editor / OS junk
+*.swp
+*~
+.DS_Store
